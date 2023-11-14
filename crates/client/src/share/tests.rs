@@ -176,10 +176,31 @@ fn foreground_modes_state_their_own_lifetime_once() {
     let lines = share_lines(&link_share(eight_hours, 895, now), Some(&Foreground { duration_s: Some(1800) }), now);
     assert!(lines.iter().any(|l| l == "Sharing for 30m; Ctrl-C stops sharing sooner."), "{lines:?}");
     assert!(!lines.iter().any(|l| l.starts_with("Tunnel expires")), "{lines:?}");
-    let lines = share_lines(&link_share(eight_hours, 895, now), Some(&Foreground { duration_s: None }), now);
-    assert!(lines.iter().any(|l| l == "Sharing until this command exits; Ctrl-C stops sharing."), "{lines:?}");
+    // A never-expiring tunnel stays silent about expiry under --for too.
+    let lines =
+        share_lines(&link_share(NEVER_EXPIRES, LINK_TTL_S, now), Some(&Foreground { duration_s: Some(1800) }), now);
+    assert!(lines.iter().any(|l| l == "Sharing for 30m; Ctrl-C stops sharing sooner."), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("expires")), "{lines:?}");
+    // --until-exit takes its lifetime from --ttl, so that expiry is named too.
+    let until_exit = Foreground { duration_s: None };
+    let lines = share_lines(&link_share(eight_hours, 895, now), Some(&until_exit), now);
+    assert!(
+        lines.iter().any(|l| l == "Sharing until this command exits (tunnel expires in 8h); Ctrl-C stops sharing."),
+        "{lines:?}"
+    );
     assert!(!lines.iter().any(|l| l.starts_with("Tunnel expires")), "{lines:?}");
     assert!(lines.iter().any(|l| l.contains("(works once, within 14.9 min)")), "{lines:?}");
+    // The expiry keeps the same rounding as the background line.
+    let lines = share_lines(&link_share(now as i64 + 8 * 3600 - 29, 895, now), Some(&until_exit), now);
+    assert!(
+        lines.iter().any(|l| l == "Sharing until this command exits (tunnel expires in 8h); Ctrl-C stops sharing."),
+        "{lines:?}"
+    );
+    // --until-exit --ttl never: only the foreground condition remains.
+    let lines = share_lines(&link_share(NEVER_EXPIRES, LINK_TTL_S, now), Some(&until_exit), now);
+    assert!(lines.iter().any(|l| l == "Sharing until this command exits; Ctrl-C stops sharing."), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("tunnel expires")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == "This tunnel never expires."), "{lines:?}");
 }
 
 /// A daemon serving `tunnel_id` (feature `expect` if `expect`) that

@@ -221,19 +221,28 @@ pub(super) fn share_lines(shared: &ShareOutput, foreground: Option<&Foreground>,
     lines
 }
 
-/// How long the tunnel itself lives. `--for` and `--until-exit` already said it.
+/// How long the tunnel itself lives. `--for` and `--until-exit` already said it,
+/// but `--until-exit` still ends when `--ttl` runs out, so that expiry is named.
 fn tunnel_lifetime_line(shared: &ShareOutput, foreground: Option<&Foreground>, now: u64) -> String {
     match foreground {
         Some(Foreground { duration_s: Some(s) }) => {
             format!("Sharing for {}; Ctrl-C stops sharing sooner.", human_duration(*s))
         }
-        Some(_) => "Sharing until this command exits; Ctrl-C stops sharing.".to_string(),
+        Some(_) if shared.never_expires => "Sharing until this command exits; Ctrl-C stops sharing.".to_string(),
+        Some(_) => format!(
+            "Sharing until this command exits (tunnel expires in {}); Ctrl-C stops sharing.",
+            human_duration(round_duration(remaining_lifetime(shared, now)))
+        ),
         None if shared.never_expires => "This tunnel never expires.".to_string(),
         None => {
-            let remaining = (shared.expires_at - now as i64).max(0) as u64;
-            format!("Tunnel expires in {}.", human_duration(round_duration(remaining)))
+            format!("Tunnel expires in {}.", human_duration(round_duration(remaining_lifetime(shared, now))))
         }
     }
+}
+
+/// How long the tunnel has left at `now`.
+fn remaining_lifetime(shared: &ShareOutput, now: u64) -> u64 {
+    (shared.expires_at - now as i64).max(0) as u64
 }
 
 /// Round to the nearest minute (keeping seconds under a minute), so a tunnel

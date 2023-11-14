@@ -119,7 +119,8 @@ after unsharing (exit 0, or 3/4 if the tunnel was revoked or replaced
 meanwhile). `--until-exit` does the same without a duration. Both always make
 their own share, whatever else runs. The tunnel's lifetime is the `--for`
 duration, or `--ttl` (8 h) for `--until-exit`, so it also ends if the process is
-killed. `unshare` with nothing shared prints `nothing shared` and exits 0.
+killed; the plain-text output names that expiry either way. `unshare` with
+nothing shared prints `nothing shared` and exits 0.
 
 Browser login prints a code and the approval page (`https://<ui host>/device`);
 sign in there, type the code, check the machine name and address, and approve.
