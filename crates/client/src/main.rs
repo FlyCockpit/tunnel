@@ -102,7 +102,7 @@ enum Cmd {
     #[command(after_long_help = SHARE_NOTES)]
     Share {
         /// Add ports to an existing share (id or unique name).
-        #[arg(long, conflicts_with_all = ["ttl", "label", "for_s", "until_exit"])]
+        #[arg(long, conflicts_with_all = ["ttl", "label", "for_s", "until_exit", "link_ttl"])]
         to: Option<String>,
         /// Stay in the foreground until interrupted, then unshare. Lifetime comes from --ttl.
         #[arg(long, conflicts_with = "for_s")]
@@ -131,6 +131,12 @@ enum Cmd {
         #[arg(long = "for", value_name = "DURATION", num_args = 0..=1, require_equals = true,
               default_missing_value = "1h", value_parser = login::parse_duration, conflicts_with = "ttl")]
         for_s: Option<u64>,
+        /// How long each access link `share` mints works, e.g. 30m, 2h (default 1h);
+        /// single-use links, capped to the tunnel's remaining life. Not with --public,
+        /// --password or --to.
+        #[arg(long, value_name = "DURATION", value_parser = share::parse_link_ttl,
+              conflicts_with_all = ["public", "password", "to"])]
+        link_ttl: Option<u64>,
         /// A machine-readable tag (default `share-<hostname>`); `GET /v1/tunnels?label=` matches it exactly.
         #[arg(long)]
         label: Option<String>,
@@ -291,7 +297,8 @@ when it should end with this command. Both unshare on Ctrl-C, SIGTERM and SIGHUP
 Use public access and --ttl never only when the human asks and the account permits it.
 
 Send the owner to open_url (Open it signed in). Links are for other people: by default
-they work once, within 1 hour, capped to the tunnel's remaining life.
+they work once, within 1 hour (--link-ttl sets another lifetime, 30s at least), capped
+to the tunnel's remaining life. The tunnel's own lifetime is printed separately.
 Visitors' browsers get the sign-in page: a link, or the password form. Only page loads
 (`Sec-Fetch-Dest: document`, `iframe` or `frame`; without that header, `Accept: text/html`)
 are redirected. Anything else (curl, fetch, an agent) gets 401, in password mode too.
@@ -356,12 +363,14 @@ async fn run(cmd: Cmd) -> anyhow::Result<i32> {
             label,
             name,
             target,
+            link_ttl,
             json,
         } => {
             let access = share::ShareAccess { public, password, link, username };
             let foreground =
                 if until_exit || for_s.is_some() { Some(share::Foreground { duration_s: for_s }) } else { None };
-            share::share(ports, access, ttl, label, name, target, share::Output { json }, foreground, to).await
+            let out = share::Output { json };
+            share::share(ports, access, ttl, label, name, target, out, foreground, to, link_ttl).await
         }
         Cmd::Link { target, port, reusable, ttl, label, json } => {
             share::link(target, port, reusable, ttl, label, share::Output { json }).await
@@ -457,6 +466,10 @@ mod tests {
             "Sec-Fetch-Dest: document",
             "Accept: text/html",
             "401",
+            "--link-ttl",
+            "Host: localhost:<port>",
+            "Access-Control-Allow-Origin",
+            "Set-Cookie",
         ] {
             assert!(AGENT_SKILL.contains(needle), "skill lacks {needle:?}");
         }
@@ -472,6 +485,7 @@ mod tests {
             "--until-exit",
             "Open it signed in",
             "1 hour",
+            "--link-ttl",
             "login_url",
             "Sec-Fetch-Dest: document",
             "Accept: text/html",
@@ -487,7 +501,13 @@ mod tests {
 
     #[test]
     fn new_share_argument_conflicts_and_link_default() {
-        for extra in [vec!["--ttl", "1h"], vec!["--label", "tag"], vec!["--for"], vec!["--until-exit"]] {
+        for extra in [
+            vec!["--ttl", "1h"],
+            vec!["--label", "tag"],
+            vec!["--for"],
+            vec!["--until-exit"],
+            vec!["--link-ttl", "30m"],
+        ] {
             let mut args = vec!["tunnel", "share", "3000", "--to", "abcdefghij"];
             args.extend(extra);
             assert_eq!(Cli::try_parse_from(args).err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
@@ -505,6 +525,36 @@ mod tests {
             panic!("link")
         };
         assert_eq!(ttl, 3600);
+    }
+
+    #[test]
+    fn share_link_ttl_is_optional_and_conflicts_with_other_modes() {
+        let link_ttl = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Share { link_ttl, .. }) => Ok(link_ttl),
+            Ok(_) => panic!("not share"),
+            Err(e) => Err(e.kind()),
+        };
+        assert_eq!(link_ttl(&["tunnel", "share", "3000"]), Ok(None));
+        assert_eq!(link_ttl(&["tunnel", "share", "3000", "--link-ttl", "30m"]), Ok(Some(1800)));
+        assert_eq!(link_ttl(&["tunnel", "share", "3000", "--link-ttl=45s"]), Ok(Some(45)));
+        assert_eq!(
+            link_ttl(&["tunnel", "share", "3000", "--link-ttl", "never"]),
+            Err(clap::error::ErrorKind::ValueValidation)
+        );
+        // The server's shortest access-link lifetime.
+        assert_eq!(
+            link_ttl(&["tunnel", "share", "3000", "--link-ttl", "10s"]),
+            Err(clap::error::ErrorKind::ValueValidation)
+        );
+        assert_eq!(link_ttl(&["tunnel", "share", "3000", "--link-ttl", "30s"]), Ok(Some(30)));
+        // A link-mode share may also be in the foreground: --link-ttl applies there too.
+        assert_eq!(link_ttl(&["tunnel", "share", "3000", "--for=1h", "--link-ttl", "10m"]), Ok(Some(600)));
+        for mode in [vec!["--public"], vec!["--password"]] {
+            let mut args = vec!["tunnel", "share", "3000"];
+            args.extend(mode);
+            args.extend(["--link-ttl", "30m"]);
+            assert_eq!(Cli::try_parse_from(args).err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

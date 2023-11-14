@@ -41,9 +41,10 @@ random id. Do not put secrets or credentials in a name.
 
 Send the owner to `open_url` (the text output calls it **Open it signed in**).
 They sign in there to open and manage their share. Access links are for other
-people: one per person, single-use, valid for 1 hour by default, capped to the
-tunnel's remaining life. Do not mint a new link for the owner. If `open_url`
-is absent, say that the server did not provide its owner page.
+people: one per person, single-use, valid for 1 hour by default (`--link-ttl`
+on the share, e.g. `--link-ttl 30m`), capped to the tunnel's remaining life.
+Do not mint a new link for the owner. If `open_url` is absent, say that the
+server did not provide its owner page.
 
 ## Lifetime
 
@@ -76,7 +77,8 @@ To add ports, rename, or change access on your existing share:
 tunnel share 5173 --to ab12cd3efg --name "API + UI" --json
 ```
 
-`--to` cannot change lifetime or label and cannot use either foreground mode.
+`--to` cannot change lifetime, label or link lifetime and cannot use either
+foreground mode.
 
 ## Visitors and links
 
@@ -107,6 +109,23 @@ The gate redirects only page loads: `Sec-Fetch-Dest: document` (or
 `iframe`/`frame`), or `Accept: text/html` without that header. Anything else
 (curl, fetch, an agent) gets **401**, in password mode too. Its body names
 `login_url`; a curl 401 does not mean the app is broken. HTTP Basic is not supported.
+
+## How the app sees its origin
+
+`tunnel` rewrites the public origin automatically, so the app keeps seeing a
+normal local origin:
+
+- requests reach the app with `Host: localhost:<port>`, and `Origin`/`Referer`
+  pointing at this tunnel (`https://<port>-<id>.<zone>`) arrive as
+  `http://localhost:<port>`;
+- response `Location` and `Access-Control-Allow-Origin` values for
+  `http://localhost:<port>` come back as the public URL;
+- `Domain` attributes are stripped from `Set-Cookie`, so cookies stay host-only.
+
+Run the app at its normal local origin (`http://localhost:<port>`) and do not
+add a public-URL or base-URL mode for the share. Configure one only when the app
+embeds absolute URLs in HTML or JSON response bodies, or relies on external
+OAuth callbacks.
 
 ## Limits and troubleshooting
 

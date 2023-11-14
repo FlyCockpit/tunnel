@@ -728,6 +728,7 @@ you approve it in the browser (see above). Without a browser,
 ```sh
 tunnel login                # on the laptop; paste tnenr_…@tunnel.example.com
 tunnel share 3000                 # a new background share; prints its id and a one-time link (1 h)
+tunnel share 3000 --link-ttl 30m  # that one-time link works 30 min instead (capped to the tunnel's life)
 tunnel share 5173 --to <id>       # add a port to that share
 tunnel share 8080 --public        # another, independent share
 tunnel status                     # every share on this machine
@@ -750,8 +751,10 @@ non-browser clients with a 401). `tunnel status --json` adds the tunnel's
 can read the tunnel. `share` also prints where the owner opens the preview signed
 in (`open_url` in `--json`). A plain share outlives the command, for `--ttl` or
 until `tunnel unshare`. `share --for=8h` ends by itself and `share --until-exit`
-ends with the command (Ctrl-C, SIGTERM or SIGHUP). `tunnel help agent` prints the
-agent skill (`docs/agent/SKILL.md`).
+ends with the command (Ctrl-C, SIGTERM or SIGHUP). `share` prints the tunnel's
+own lifetime (`Tunnel expires in 8h.`) separately from each one-time link's
+(`works once, within 60 min`, or whatever `--link-ttl` asked for). `tunnel help
+agent` prints the agent skill (`docs/agent/SKILL.md`).
 
 `tunnel service install` (opt-in; `tunnel login` offers it once) brings
 background shares back after a reboot and keeps them up after logout, on Linux

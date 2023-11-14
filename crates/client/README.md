@@ -70,6 +70,7 @@ tunnel share 3000 [5173 …]                               # a new link-only sha
 tunnel share 3000 --public                               # anyone with the URL (if the server allows it)
 TUNNEL_SHARE_PASSWORD=… tunnel share 3000 --password [--username bob]
 tunnel share 3000 --for=30m                              # foreground: unshares after 30 min or on Ctrl-C (bare --for: 1h)
+tunnel share 3000 --link-ttl 30m                         # each one-time link works 30 min instead of 1 hour
 tunnel share 3000 --until-exit                           # foreground: unshares on Ctrl-C, SIGTERM or SIGHUP
 tunnel share 5173 --to <ID|NAME>                         # add a port to a share
 tunnel share 3000 --to <ID|NAME> --link [--name "API"]   # change its access or name
@@ -152,9 +153,13 @@ this account's live-tunnel limit (10, across all its machines) is reached; …
 ask an admin to raise the limit`.
 `share --to` keeps the share's expiry, and its access mode unless an access flag
 is given. Password mode defaults to username `preview`. `share` prints links
-that work once, for up to 1 hour; `link` uses the same default (`--ttl` overrides it), and
+that work once, for up to 1 hour (`share --link-ttl 30m|2h` sets another
+lifetime, 30 seconds at least; it is refused with `--public`, `--password` and
+`--to`); `link` uses the same 1 hour default (`--ttl` overrides it), and
 selects the first shared port unless `--port` is given. Link lifetimes are capped
-at the tunnel's remaining lifetime with a small margin.
+at the tunnel's remaining lifetime with a small margin. `share` prints the
+tunnel's own remaining lifetime (`Tunnel expires in 8h.`) separately from each
+link's, so `--ttl 8h` is never confused with the hour a one-time link works.
 
 ## Environment
 
