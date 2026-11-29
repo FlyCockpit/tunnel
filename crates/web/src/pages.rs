@@ -15,7 +15,7 @@ use crate::ui::{
     CodeField, Copy, Empty, ErrorBox, bytes, duration_text, field_refused, focus_id, focus_later, relative, run,
     run_code, traffic_text, used_of, value, when,
 };
-use crate::{ctx, navigate, refresh_session};
+use crate::{ctx, navigate, session_changed};
 
 pub fn route(path: String) -> AnyView {
     let session = ctx().session.get_untracked();
@@ -124,7 +124,7 @@ fn open_preview(tunnel: String, port: u16, error: RwSignal<Option<String>>) {
             Err(e) => {
                 let _ = tab.close();
                 if e.status == 401 && e.code == "signed_out" {
-                    refresh_session().await;
+                    session_changed().await;
                 }
                 error.set(Some(err_text(&e)));
             }

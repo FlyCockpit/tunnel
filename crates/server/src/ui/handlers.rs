@@ -192,6 +192,8 @@ async fn usage_json(state: &AppState, user_id: &str) -> ApiResult<Value> {
 }
 
 async fn session(State(state): State<Arc<AppState>>, ctx: Ctx) -> ApiResult<Json<Value>> {
+    let session_hash = ctx.session.as_ref().map(|(id, _)| tokens::hash_token(id));
+    state.ui.session_lookup.answer(ctx.ip, session_hash).map_err(super::session_checks_limited)?;
     // An owner someone can sign in as: one created for machines before anyone
     // signed up has no password yet, and the sign-in page should say how to claim it.
     let owner_exists = state.db.owner_exists().await? && !state.db.owner_without_password().await?;

@@ -414,7 +414,7 @@ async fn device_polls_over_the_limit_are_slowed_down_before_the_body_arrives() {
 async fn session_checks_are_rate_limited_per_address() {
     let state = test_state_with(&[], |c| c.ui_host = Some("ui.example.com".into()));
     let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-    while state.ui.session_lookup.check(ip) {}
+    while state.ui.session_lookup.address(ip).is_ok() {}
     let resp = super::tests::request_from(
         &state,
         "127.0.0.1:9".parse().unwrap(),
@@ -425,6 +425,7 @@ async fn session_checks_are_rate_limited_per_address() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key(header::RETRY_AFTER));
     assert!(body_text(resp).await.contains("rate_limited"));
     // Another address still gets its answer.
     let other = super::tests::request_from(

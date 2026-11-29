@@ -11,11 +11,13 @@ mod device;
 mod email;
 mod limits;
 mod pages;
+mod session;
 mod theme;
 mod types;
 mod ui;
 
 use leptos::prelude::*;
+pub use session::{refresh_session, session_changed};
 use types::SessionInfo;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
@@ -23,9 +25,13 @@ use wasm_bindgen::prelude::Closure;
 /// The signed-in state, shared by every page.
 #[derive(Clone, Copy)]
 pub struct Ctx {
+    /// The last definite answer of `/ui/api/session`; `None` until one came.
     pub session: RwSignal<Option<SessionInfo>>,
     pub path: RwSignal<String>,
     pub notice: RwSignal<Option<String>>,
+    /// A session lookup or sign-out that failed, shown by the shell with
+    /// what to do; cleared by the next answer.
+    pub problem: RwSignal<Option<session::Problem>>,
 }
 
 thread_local! {
@@ -56,26 +62,14 @@ pub fn navigate(to: &str) {
     }
 }
 
-/// Re-read `/ui/api/session` (after sign-in, sign-out, role changes).
-pub async fn refresh_session() {
-    let session = api::get("/ui/api/session").await.ok().and_then(|v| serde_json::from_value::<SessionInfo>(v).ok());
-    match session {
-        Some(s) => {
-            api::set_csrf(s.csrf.clone());
-            boot::remember(Some(&s));
-            ctx().session.set(Some(s));
-        }
-        // Shown as signed out, so the next first paint is too.
-        None => {
-            boot::remember(None);
-            ctx().session.set(None);
-        }
-    }
-}
-
 #[component]
 fn App() -> impl IntoView {
-    let c = Ctx { session: RwSignal::new(None), path: RwSignal::new(location_path()), notice: RwSignal::new(None) };
+    let c = Ctx {
+        session: RwSignal::new(None),
+        path: RwSignal::new(location_path()),
+        notice: RwSignal::new(None),
+        problem: RwSignal::new(None),
+    };
     CTX.with(|cell| {
         let _ = cell.set(c);
     });
@@ -98,6 +92,7 @@ fn App() -> impl IntoView {
         let _ = w.add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
     }
     on_pop.forget();
+    session::listen_for_sign_out();
 
     view! {
         // Until the session is known, index.html's copy of the shell stays.
@@ -109,7 +104,10 @@ fn App() -> impl IntoView {
                 // Read, not just tracked: a memo that is never read is never
                 // computed, so it would never subscribe to the session.
                 let _ = auth.get();
-                pages::route(c.path.get())
+                // No answer yet (the first lookup failed): only the shell's
+                // error and its retry, never a sign-in form for someone who
+                // may well be signed in.
+                c.session.with_untracked(Option::is_some).then(|| pages::route(c.path.get()))
             }}</ui::Shell>
         </Show>
     }

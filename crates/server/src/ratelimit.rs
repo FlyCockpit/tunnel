@@ -35,6 +35,11 @@ impl RateLimiter {
     pub fn check(&self, ip: IpAddr) -> bool {
         self.check_key(bucket(ip))
     }
+
+    /// [`Self::check`], or how long until `ip` has budget again.
+    pub fn try_ip(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.try_key(bucket(ip))
+    }
 }
 
 impl<K: Hash + Eq> Limiter<K> {
@@ -55,8 +60,13 @@ impl<K: Hash + Eq> Limiter<K> {
 
     /// Count one attempt for `key`; `false` if it exceeds the per-minute budget.
     pub fn check_key(&self, key: K) -> bool {
+        self.try_key(key).is_ok()
+    }
+
+    /// [`Self::check_key`], or how long until `key` has budget again.
+    pub fn try_key(&self, key: K) -> Result<(), Duration> {
         if self.per_min == 0 {
-            return true;
+            return Ok(());
         }
         let now = Instant::now();
         let mut guard = self.windows.lock().expect("ratelimit lock");
@@ -88,10 +98,10 @@ impl<K: Hash + Eq> Limiter<K> {
             *entry = (now, 0);
         }
         if entry.1 >= self.per_min {
-            return false;
+            return Err(self.window.saturating_sub(now.duration_since(entry.0)));
         }
         entry.1 += 1;
-        true
+        Ok(())
     }
 }
 
@@ -145,6 +155,20 @@ mod tests {
         assert!(rl.check(ip));
         assert!(!rl.check(ip));
         assert!(rl.check("203.0.113.6".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_refusal_says_when_the_window_resets() {
+        let rl = RateLimiter::new(1);
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        assert_eq!(rl.try_ip(ip), Ok(()));
+        let wait = rl.try_ip(ip).unwrap_err();
+        assert!(wait > Duration::from_secs(55) && wait <= WINDOW, "{wait:?}");
+        let mut windows = rl.windows.lock().unwrap();
+        windows.map.values_mut().for_each(|(start, _)| *start -= Duration::from_secs(50));
+        drop(windows);
+        let wait = rl.try_ip(ip).unwrap_err();
+        assert!(wait > Duration::from_secs(5) && wait <= Duration::from_secs(10), "{wait:?}");
     }
 
     #[test]

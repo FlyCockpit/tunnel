@@ -200,8 +200,8 @@ where
     let svc = service_fn(move |mut req: Request<Incoming>| {
         let watch = svc_watch.clone();
         req.extensions_mut().insert(watch.clone());
-        let routed = handler(req);
-        async move { Ok::<_, Infallible>(watch.respond(routed).await) }
+        let responding = watch.respond(handler(req));
+        async move { Ok::<_, Infallible>(responding.await) }
     });
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -293,9 +293,8 @@ async fn serve_http_redirect(state: Arc<AppState>, listener: TcpListener) -> any
             let watch = ConnWatch::new(Timeouts::default());
             let svc_watch = watch.clone();
             let svc = service_fn(move |req: Request<Incoming>| {
-                let resp = redirect(&hosts, &req);
-                let watch = svc_watch.clone();
-                async move { Ok::<_, Infallible>(watch.respond(async { resp }).await) }
+                let responding = svc_watch.respond(std::future::ready(redirect(&hosts, &req)));
+                async move { Ok::<_, Infallible>(responding.await) }
             });
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -307,7 +306,7 @@ async fn serve_http_redirect(state: Arc<AppState>, listener: TcpListener) -> any
                 out = conn.as_mut() => out,
                 limit = watch.until_limit() => match limit {
                     Limit::Drop => Ok(()),
-                    Limit::Idle => {
+                    Limit::Shutdown => {
                         conn.as_mut().graceful_shutdown();
                         tokio::select! {
                             out = conn.as_mut() => out,
@@ -340,6 +339,10 @@ fn redirect<B>(hosts: &Hosts, req: &Request<B>) -> Response<Body> {
 #[cfg(test)]
 #[path = "listener_limit_tests.rs"]
 mod limit_tests;
+
+#[cfg(test)]
+#[path = "listener_stall_tls_tests.rs"]
+mod stall_tls_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

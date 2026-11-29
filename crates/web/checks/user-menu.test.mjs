@@ -3,7 +3,7 @@
 // behaviour is covered by the e2e walk.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isCurrent, markup, step, THEMES, typeahead } from "../static/menu.js";
+import { isCurrent, markup, signOut, step, THEMES, typeahead } from "../static/menu.js";
 
 /** `[role, text]` of each item, in order. */
 const items = (html) =>
@@ -79,4 +79,49 @@ test("the current page: itself or below it, / is the tunnels list", () => {
   assert.ok(isCurrent("/admin/users", "/admin/users"));
   assert.ok(!isCurrent("/admin/users", "/admin/status"));
   assert.ok(!isCurrent("/accounting", "/account"));
+});
+
+/** A window for signOut: records what it was asked to do. */
+function fakeWindow({ appTakesOver = false, session = 200, logout = 200 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    dispatchEvent(ev) {
+      calls.push(["event", ev.type, ev.cancelable]);
+      return !appTakesOver;
+    },
+    async fetch(path, init = {}) {
+      calls.push(["fetch", path, init.headers?.["X-Tunnel-CSRF"]]);
+      const status = path === "/ui/api/session" ? session : logout;
+      return { ok: status < 300, json: async () => ({ csrf: "tok" }) };
+    },
+    alert(text) {
+      calls.push(["alert", text]);
+    },
+    tunnelShell: { forget: () => calls.push(["forget"]) },
+    location: { assign: (to) => calls.push(["assign", to]) },
+  };
+}
+
+test("sign out goes to the app once it runs, which signs out with its own token", async () => {
+  const win = fakeWindow({ appTakesOver: true });
+  await signOut(win);
+  assert.deepEqual(win.calls, [["event", "tunnel-sign-out", true]]);
+});
+
+test("before the app runs, the menu signs out and reloads only once the server confirmed it", async () => {
+  const ok = fakeWindow();
+  await signOut(ok);
+  assert.deepEqual(ok.calls.slice(1), [
+    ["fetch", "/ui/api/session", "1"],
+    ["fetch", "/ui/api/logout", "tok"],
+    ["forget"],
+    ["assign", "/"],
+  ]);
+  for (const refused of [fakeWindow({ session: 429 }), fakeWindow({ logout: 403 })]) {
+    await signOut(refused);
+    const last = refused.calls.at(-1);
+    assert.equal(last[0], "alert");
+    assert.ok(!refused.calls.some((c) => c[0] === "assign" || c[0] === "forget"), "stays as it is");
+  }
 });

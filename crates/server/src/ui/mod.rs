@@ -82,16 +82,13 @@ where
         return error_response(e);
     }
     // Every page load asks for its session (a lookup by cookie): bounded per
-    // address before anything else happens.
+    // address before anything else happens (the handler then applies the
+    // session's own budget).
     if req.uri().path() == "/ui/api/session"
         && let Some(PeerAddr(peer)) = req.extensions().get::<PeerAddr>()
-        && !state.ui.session_lookup.check(peer.ip())
+        && let Err(wait) = state.ui.session_lookup.address(peer.ip())
     {
-        return error_response(ApiError::new(
-            http::StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "Too many requests from this address; wait a minute and reload",
-        ));
+        return error_response(session_checks_limited(wait));
     }
     let (req, _in_flight) = match api::body::read(&state, req).await {
         Ok(read) => read,
@@ -122,6 +119,12 @@ fn error_response(e: ApiError) -> Response<Body> {
     // Cookie-authenticated routes never ask for a bearer token.
     resp.headers_mut().remove(header::WWW_AUTHENTICATE);
     resp
+}
+
+/// Too many `GET /ui/api/session` (see `SessionLookups`): says when to retry.
+pub(crate) fn session_checks_limited(wait: std::time::Duration) -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many sign-in checks from here; wait a moment")
+        .retry_after(wait)
 }
 
 fn forbidden(code: &'static str, message: &str) -> ApiError {

@@ -252,8 +252,11 @@ client can hold:
   503).
 - **Slow readers:** a response the visitor stops reading for 60 seconds (its
   TCP or HTTP/2 window stays full) is aborted, which releases the tunnel
-  stream and its buffer; a connection left with more than 8 such responses
-  is closed. A quiet origin (SSE, long polls) is not a slow reader. An
+  stream and its buffer; a connection left with nothing but such responses
+  gets a graceful close at once (HTTP/2 `GOAWAY`, closed 10 seconds later;
+  while other requests or streams on it are in progress, the close waits for
+  them, but any still running once it has started get only those 10
+  seconds), and one with more than 8 of them is closed. A quiet origin (SSE, long polls) is not a slow reader. An
   upload to a preview that sends nothing for 60 seconds while the app is
   reading it is cut.
 - **Proxy buffers:** each proxied request or WebSocket in progress may buffer
@@ -269,7 +272,12 @@ client can hold:
   tunnel until the slow-reader limit cuts it.
 - **Rate limits** (per address, per minute, counted before the body is read):
   `/v1/device/code` (`limits.login_rate_per_min`), `/v1/device/token` (60,
-  answered with RFC 8628 `slow_down`) and `GET /ui/api/session` (120). The
+  answered with RFC 8628 `slow_down`) and `GET /ui/api/session` (600 per
+  address in all). Once its cookie is resolved, a session check also counts
+  against 120 per signed-in session (so colleagues behind one NAT do not
+  share a budget) or, without a session, 120 per address. Refused session
+  checks carry `Retry-After`; the web UI then keeps what it shows, says why
+  and retries at that time. The
   limiters track at most 100,000 addresses or keys each and drop the oldest
   windows first when full.
 

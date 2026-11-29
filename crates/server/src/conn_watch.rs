@@ -12,6 +12,13 @@
 //!   and polling it again fails, which aborts that response. A stalled
 //!   response no longer counts as activity, and a connection holding more
 //!   than [`MAX_STALLED`] of them is dropped.
+//! - **Only stalled responses left:** graceful shutdown at once, not an idle
+//!   period later. hyper does not poll a body again while the visitor grants
+//!   no window or buffer space, so a cut response cannot fail by itself and
+//!   its stream would stay open; the shutdown and [`Timeouts::close_grace`]
+//!   end it within about `stall + tick + close_grace`. A connection that
+//!   still carries other work (a request, a WebSocket, an upload, a
+//!   streaming response, even a silent one) keeps running.
 //!
 //! Silent origins (SSE, long polls) are not stalls: the body is waiting on
 //! the origin, not on the visitor.
@@ -93,6 +100,8 @@ impl Drop for Busy {
 enum Verdict {
     Active,
     IdleSince(Instant),
+    /// Nothing but stalled responses (at most [`MAX_STALLED`]) is left.
+    OnlyStalled,
     TooManyStalled,
 }
 
@@ -121,24 +130,34 @@ impl ConnWatch {
 
     /// Route one request with the connection marked busy, then track its
     /// response body (bodies that are already complete need no tracking).
-    pub async fn respond(self: &Arc<Self>, routed: impl Future<Output = Response<Body>>) -> Response<Body> {
+    /// Busy from this call on, not from the first poll: hyper accepts the
+    /// request when it calls the service and schedules the returned future
+    /// later, and a sweep in between must not take it for a connection
+    /// with nothing but stalled responses.
+    pub fn respond<F: Future<Output = Response<Body>>>(
+        self: &Arc<Self>,
+        routed: F,
+    ) -> impl Future<Output = Response<Body>> + use<F> {
         let busy = self.busy();
-        let response = routed.await;
-        if response.body().is_end_stream() {
+        let watch = self.clone();
+        async move {
+            let response = routed.await;
+            if response.body().is_end_stream() {
+                drop(busy);
+                return response;
+            }
+            let (parts, body) = response.into_parts();
+            let slot = Arc::new(Slot {
+                body: Mutex::new(Some(body)),
+                // The head is handed over now: hyper polls the body as soon as the
+                // visitor can take more, so one never polled is a stall too.
+                handed_at: AtomicU64::new(watch.now_ms()),
+                stalled: AtomicBool::new(false),
+            });
+            watch.lock().bodies.push(Arc::downgrade(&slot));
             drop(busy);
-            return response;
+            Response::from_parts(parts, Body::new(Tracked { watch, slot, done: false }))
         }
-        let (parts, body) = response.into_parts();
-        let slot = Arc::new(Slot {
-            body: Mutex::new(Some(body)),
-            // The head is handed over now: hyper polls the body as soon as the
-            // visitor can take more, so one never polled is a stall too.
-            handed_at: AtomicU64::new(self.now_ms()),
-            stalled: AtomicBool::new(false),
-        });
-        self.lock().bodies.push(Arc::downgrade(&slot));
-        drop(busy);
-        Response::from_parts(parts, Body::new(Tracked { watch: self.clone(), slot, done: false }))
     }
 
     fn sweep(&self, now: Instant) -> Verdict {
@@ -175,6 +194,8 @@ impl ConnWatch {
             Verdict::TooManyStalled
         } else if active {
             Verdict::Active
+        } else if stalled > 0 {
+            Verdict::OnlyStalled
         } else {
             Verdict::IdleSince(state.last_active)
         };
@@ -191,8 +212,9 @@ impl ConnWatch {
 /// What the connection's owner must do once [`ConnWatch::until_limit`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
-    /// Idle: start a graceful shutdown, then wait out [`ConnWatch::closing`].
-    Idle,
+    /// Idle, or only stalled responses left: start a graceful shutdown, then
+    /// wait out [`ConnWatch::closing`].
+    Shutdown,
     /// Drop the connection now.
     Drop,
 }
@@ -209,8 +231,12 @@ impl ConnWatch {
             let now = Instant::now();
             match self.sweep(now) {
                 Verdict::Active => {}
-                Verdict::IdleSince(since) if now.duration_since(since) >= t.idle => return Limit::Idle,
+                Verdict::IdleSince(since) if now.duration_since(since) >= t.idle => return Limit::Shutdown,
                 Verdict::IdleSince(_) => {}
+                Verdict::OnlyStalled => {
+                    tracing::debug!("only stalled responses are left on the connection; shutting it down");
+                    return Limit::Shutdown;
+                }
                 Verdict::TooManyStalled => {
                     tracing::debug!("connection holds too many stalled responses; dropping it");
                     return Limit::Drop;
@@ -411,7 +437,7 @@ mod tests {
         let frame = body.frame().await.unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), "x");
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(matches!(watch.sweep(Instant::now()), Verdict::IdleSince(_)), "a stalled body is not activity");
+        assert!(matches!(watch.sweep(Instant::now()), Verdict::OnlyStalled), "a stalled body is not activity");
         assert!(dropped.load(Ordering::SeqCst), "the origin side is released at once");
         assert!(body.frame().await.unwrap().is_err(), "the cut response fails rather than ending cleanly");
         assert_eq!(body.size_hint().exact(), Some(0));
@@ -429,7 +455,7 @@ mod tests {
         assert!(last.is_end_stream());
         assert!(matches!(watch.sweep(Instant::now()), Verdict::Active));
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(matches!(watch.sweep(Instant::now()), Verdict::IdleSince(_)), "neither counts as activity");
+        assert!(matches!(watch.sweep(Instant::now()), Verdict::OnlyStalled), "neither counts as activity");
         assert!(dropped.load(Ordering::SeqCst));
         drop((never, last));
     }
@@ -443,7 +469,7 @@ mod tests {
         drop(body);
         assert!(matches!(watch.sweep(Instant::now()), Verdict::Active), "data waiting for the visitor");
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(matches!(watch.sweep(Instant::now()), Verdict::IdleSince(_)), "stalled once the limit passed");
+        assert!(matches!(watch.sweep(Instant::now()), Verdict::OnlyStalled), "stalled once the limit passed");
         assert_eq!(&data[..], b"queued");
         drop(data);
         assert!(matches!(watch.sweep(Instant::now()), Verdict::IdleSince(_)));
@@ -540,12 +566,68 @@ mod tests {
     async fn an_idle_connection_is_shut_down_then_dropped_after_the_grace() {
         let watch = ConnWatch::new(short());
         let started = Instant::now();
-        assert_eq!(watch.until_limit().await, Limit::Idle);
+        assert_eq!(watch.until_limit().await, Limit::Shutdown);
         let idle = started.elapsed();
         assert!(idle >= Duration::from_millis(300) && idle < Duration::from_secs(2), "{idle:?}");
         watch.closing().await;
         let total = started.elapsed();
         assert!(total >= Duration::from_millis(500) && total < Duration::from_secs(3), "{total:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_left_with_only_stalled_responses_shuts_down_without_waiting_out_the_idle_limit() {
+        let watch = ConnWatch::new(Timeouts { idle: Duration::from_secs(30), ..short() });
+        let (tx, body, dropped) = fed();
+        let mut body = watch.respond(async { Response::new(body) }).await.into_body();
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        body.frame().await.unwrap().unwrap();
+        let started = Instant::now();
+        let limit = tokio::time::timeout(Duration::from_secs(5), watch.until_limit()).await.expect("no idle wait");
+        assert_eq!(limit, Limit::Shutdown);
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(200) && waited < Duration::from_secs(2), "{waited:?}");
+        assert!(dropped.load(Ordering::SeqCst));
+        drop((tx, body));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_response_beside_live_work_does_not_shut_the_connection_down() {
+        let watch = ConnWatch::new(Timeouts { idle: Duration::from_secs(30), ..short() });
+        let (tx, body, _) = fed();
+        let mut stalled = watch.respond(async { Response::new(body) }).await.into_body();
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        stalled.frame().await.unwrap().unwrap();
+        // A silent stream (waiting on its origin), then a WebSocket.
+        let (live_tx, live, live_dropped) = fed();
+        let mut live = watch.respond(async { Response::new(live) }).await.into_body();
+        assert!(futures_util::FutureExt::now_or_never(live.frame()).is_none());
+        let waited = tokio::time::timeout(Duration::from_millis(700), watch.until_limit()).await;
+        assert!(waited.is_err(), "live streams keep the connection");
+        assert!(!live_dropped.load(Ordering::SeqCst));
+        drop((live_tx, live));
+        let socket = watch.busy();
+        let waited = tokio::time::timeout(Duration::from_millis(300), watch.until_limit()).await;
+        assert!(waited.is_err(), "a WebSocket keeps the connection");
+        drop(socket);
+        assert_eq!(watch.until_limit().await, Limit::Shutdown);
+        drop((tx, stalled));
+    }
+
+    #[tokio::test]
+    async fn a_request_hyper_accepted_but_has_not_polled_yet_keeps_the_connection() {
+        let watch = ConnWatch::new(Timeouts { idle: Duration::from_secs(30), ..short() });
+        let (tx, body, _) = fed();
+        let mut stalled = watch.respond(async { Response::new(body) }).await.into_body();
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        stalled.frame().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(matches!(watch.sweep(Instant::now()), Verdict::OnlyStalled));
+        // Called (as hyper's service does), not yet polled.
+        let accepted = watch.respond(async { Response::new(crate::util::empty()) });
+        assert!(matches!(watch.sweep(Instant::now()), Verdict::Active));
+        assert!(accepted.await.body().is_end_stream());
+        assert!(matches!(watch.sweep(Instant::now()), Verdict::OnlyStalled));
+        drop((tx, stalled));
     }
 
     #[tokio::test]
@@ -555,6 +637,6 @@ mod tests {
         let waited = tokio::time::timeout(Duration::from_millis(700), watch.until_limit()).await;
         assert!(waited.is_err(), "busy connections are not shut down");
         drop(busy);
-        assert_eq!(watch.until_limit().await, Limit::Idle);
+        assert_eq!(watch.until_limit().await, Limit::Shutdown);
     }
 }

@@ -151,18 +151,28 @@ function go(href) {
   scrollTo(0, 0);
 }
 
-// As the reference apps do: sign out, then load the start page afresh.
-async function signOut() {
+// Sign out, then load the start page afresh. The app does it once it runs
+// (src/session.rs cancels this event): with the token it holds, and it says
+// so when the server refused. Before the app has started, the menu does it
+// here and reloads only once the server confirmed it.
+export async function signOut(win = globalThis) {
+  if (!win.dispatchEvent(new Event("tunnel-sign-out", { cancelable: true }))) return;
   try {
-    const session = await (await fetch("/ui/api/session", { headers: { "X-Tunnel-CSRF": "1" } })).json();
-    await fetch("/ui/api/logout", {
+    const looked = await win.fetch("/ui/api/session", { headers: { "X-Tunnel-CSRF": "1" } });
+    if (!looked.ok) throw new Error("session");
+    const session = await looked.json();
+    const out = await win.fetch("/ui/api/logout", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Tunnel-CSRF": session.csrf || "1" },
       body: "{}",
     });
-  } catch {}
-  globalThis.tunnelShell?.forget();
-  location.assign("/");
+    if (!out.ok) throw new Error("logout");
+  } catch {
+    win.alert("Could not sign out. Wait a moment, then try again.");
+    return;
+  }
+  win.tunnelShell?.forget();
+  win.location.assign("/");
 }
 
 function onClick(ev) {

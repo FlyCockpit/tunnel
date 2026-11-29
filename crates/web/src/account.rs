@@ -12,7 +12,7 @@ use crate::ui::{
     CodeField, Copy, ErrorBox, bytes, duration_text, focus_later, relative, run, run_code, traffic_text, used_of,
     value, when,
 };
-use crate::{ctx, refresh_session};
+use crate::{ctx, refresh_session, session_changed};
 
 // ------------------------------------------------------------------ account
 
@@ -49,9 +49,13 @@ pub fn Account() -> impl IntoView {
             api::post("/ui/api/account/password", &body).await?;
             current.set(String::new());
             new_pw.set(String::new());
-            refresh_session().await;
-            notice.set(Some("Password changed. Your other sessions were signed out.".into()));
-            load_sessions();
+            // The shell's notice: the server started a new session (new cookie
+            // and token), so this page is built afresh for it, sessions included.
+            // Only while this page is still shown (not after a navigation away).
+            if !busy.is_disposed() {
+                ctx().notice.set(Some("Password changed. Your other sessions were signed out.".into()));
+            }
+            session_changed().await;
             Ok(())
         });
     };
@@ -324,5 +328,17 @@ mod tests {
         assert!(ui.contains(r#"v["recovery_code"].as_bool() == Some(true)"#));
         assert!(ui.contains(r#"<div role="status">{move || c.notice.get()"#));
         assert!(include_str!("main.rs").contains("ctx().notice.set(None)"));
+    }
+
+    #[test]
+    fn the_password_confirmation_outlives_the_page_the_new_session_rebuilds() {
+        let change = body(source(), "Account");
+        let change = &change[change.find("let change_password").unwrap()..];
+        let change = &change[..change.find("Ok(())").unwrap()];
+        let notice = change.find("ctx().notice.set(Some(\"Password changed.").expect("the shell's notice");
+        assert!(notice < change.find("session_changed().await").unwrap(), "set before the page goes");
+        let guard = change.find("if !busy.is_disposed() {").expect("not after navigating away");
+        assert!(guard < notice);
+        assert!(!change.contains("load_sessions()") && !change.contains("\n            notice.set("));
     }
 }

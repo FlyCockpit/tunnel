@@ -55,6 +55,7 @@ struct Resp {
     status: StatusCode,
     body: Value,
     set_cookie: Option<String>,
+    retry_after: Option<String>,
 }
 
 async fn send(state: &Arc<AppState>, req: Request<axum::body::Body>, ip: u8) -> Resp {
@@ -62,12 +63,13 @@ async fn send(state: &Arc<AppState>, req: Request<axum::body::Body>, ip: u8) -> 
     let resp = super::handle(state.clone(), peer(ip), req).await;
     let status = resp.status();
     let set_cookie = resp.headers().get(header::SET_COOKIE).map(|v| v.to_str().unwrap().to_string());
+    let retry_after = resp.headers().get(header::RETRY_AFTER).map(|v| v.to_str().unwrap().to_string());
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if ui_api && let Some(message) = body["error"]["message"].as_str() {
         assert!(message.chars().next().is_some_and(|c| c.is_uppercase()), "{message}");
     }
-    Resp { status, body, set_cookie }
+    Resp { status, body, set_cookie, retry_after }
 }
 
 impl Browser {
@@ -1908,3 +1910,6 @@ mod message_tests;
 
 #[path = "device_tests.rs"]
 mod device_tests;
+
+#[path = "session_limit_tests.rs"]
+mod session_limit_tests;

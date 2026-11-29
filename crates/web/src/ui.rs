@@ -4,7 +4,7 @@
 use leptos::prelude::*;
 
 use crate::api::ApiError;
-use crate::{ctx, navigate, refresh_session};
+use crate::{ctx, navigate, session_changed};
 
 /// `<a>` that navigates without a reload.
 #[component]
@@ -70,6 +70,16 @@ pub fn Shell(children: ChildrenFn) -> impl IntoView {
         </header>
         <main class="main" id="main-content">
             <div role="status">{move || c.notice.get().map(|n| view! { <div class="alert alert-success">{n}</div> })}</div>
+            <div role="alert">{move || c.problem.get().map(|p| view! {
+                <div class="alert alert-error">
+                    {p.text()}
+                    // With a Retry-After the retry is already scheduled.
+                    {p.error().retry_after.is_none().then(|| view! {
+                        " "
+                        <button class="btn btn-sm btn-outline" on:click=move |_| crate::session::retry(&p)>"Try again"</button>
+                    })}
+                </div>
+            })}</div>
             {children()}
         </main>
         <footer class="footer">
@@ -353,7 +363,7 @@ fn run_boxed(
     leptos::task::spawn_local(async move {
         if let Err(e) = fut.await {
             if e.status == 401 && e.code == "signed_out" {
-                refresh_session().await;
+                session_changed().await;
             }
             // Writes to disposed signals are no-ops in reactive_graph 0.2;
             // field focus must also be skipped when the page has gone.
@@ -401,7 +411,8 @@ mod tests {
         alive.set(true);
         alive.update(|v| *v = false);
         assert!(alive.is_disposed());
-        let refusal = ApiError { status: 400, code: "invalid_code".into(), message: "Try again.".into() };
+        let refusal =
+            ApiError { status: 400, code: "invalid_code".into(), message: "Try again.".into(), retry_after: None };
         // A late field error must not try to focus a control on another page.
         assert!(field_refused(&refusal, "invalid_code", error, "code"));
         assert!(error.is_disposed());

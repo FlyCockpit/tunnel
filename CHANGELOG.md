@@ -15,7 +15,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   server-wide budget for proxy buffers (`limits.proxy_memory_mib`) with a
   per-address share (`limits.max_proxy_requests_per_ip`), and per-address
   rate limits on `/v1/device/token` and `/ui/api/session` checked before any
-  body is read. The tunnel's Yamux window drops from 150 MiB to 56 MiB per
+  body is read (for session checks, the per-address ceiling; then a budget
+  per signed-in session, or per address without one; refused session checks
+  carry `Retry-After`, and the web UI keeps its signed-in state on a failed
+  check, says why and retries). A connection left with
+  only stalled responses gets a graceful close at once instead of after a
+  further idle minute. The tunnel's Yamux window drops from 150 MiB to 56 MiB per
   connection (192 streams, 128 requests in progress per tunnel, down from
   512) while a single large download gets up to 8 MiB of window (about 17×
   faster at a 100 ms round trip). Older clients still connect; their uploads

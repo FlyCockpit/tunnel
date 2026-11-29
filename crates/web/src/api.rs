@@ -23,6 +23,8 @@ pub struct ApiError {
     pub status: u16,
     pub code: String,
     pub message: String,
+    /// The server's `Retry-After` in seconds: asking again sooner is refused.
+    pub retry_after: Option<u32>,
 }
 
 impl std::fmt::Display for ApiError {
@@ -39,6 +41,7 @@ fn network<E>(_: E) -> ApiError {
         status: 0,
         code: "network".into(),
         message: "Could not reach the server; check your connection and try again.".into(),
+        retry_after: None,
     }
 }
 
@@ -49,7 +52,23 @@ fn unsent<E>(_: E) -> ApiError {
         status: 0,
         code: "request".into(),
         message: "This page could not send the request; reload it and try again.".into(),
+        retry_after: None,
     }
+}
+
+/// An answer this page cannot read (not JSON, or not the expected shape).
+pub fn unreadable<E>(_: E) -> ApiError {
+    ApiError {
+        status: 0,
+        code: "decode".into(),
+        message: "The server sent an unreadable answer; reload this page and try again.".into(),
+        retry_after: None,
+    }
+}
+
+/// `Retry-After` in seconds (the server never sends the date form).
+fn retry_after(value: Option<String>) -> Option<u32> {
+    value?.trim().parse().ok()
 }
 
 /// The API's messages start with a capital letter. Add final punctuation
@@ -81,6 +100,7 @@ async fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value, A
     let window = web_sys::window().expect("window");
     let resp: Response = JsFuture::from(window.fetch_with_request(&req)).await.map_err(network)?.unchecked_into();
     let status = resp.status();
+    let wait = retry_after(resp.headers().get("retry-after").ok().flatten());
     let text = match resp.text() {
         Ok(p) => JsFuture::from(p).await.ok().and_then(|v| v.as_string()).unwrap_or_default(),
         Err(_) => String::new(),
@@ -91,14 +111,11 @@ async fn call(method: &str, path: &str, body: Option<&Value>) -> Result<Value, A
             status,
             code: v["error"]["code"].as_str().unwrap_or("error").to_string(),
             message: v["error"]["message"].as_str().map(sentence).unwrap_or_else(|| format!("HTTP {status}")),
+            retry_after: wait,
         });
     }
     let text = if text.trim().is_empty() { "null" } else { &text };
-    serde_json::from_str(text).map_err(|_| ApiError {
-        status,
-        code: "decode".into(),
-        message: "The server sent an unreadable answer; reload this page and try again.".into(),
-    })
+    serde_json::from_str(text).map_err(unreadable)
 }
 
 pub async fn get(path: &str) -> Result<Value, ApiError> {
@@ -140,6 +157,15 @@ mod tests {
         assert_eq!(e.code, "network");
         assert!(e.message.contains("try again"), "{}", e.message);
         assert!(!e.message.contains("TypeError") && !e.message.contains("wasm"), "{}", e.message);
+    }
+
+    #[test]
+    fn retry_after_is_read_as_whole_seconds() {
+        assert_eq!(retry_after(Some("42".into())), Some(42));
+        assert_eq!(retry_after(Some(" 7 ".into())), Some(7));
+        assert_eq!(retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT".into())), None);
+        assert_eq!(retry_after(None), None);
+        assert_eq!(unreadable(()).retry_after, None);
     }
 
     #[test]

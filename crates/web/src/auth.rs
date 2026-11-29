@@ -9,7 +9,7 @@ use crate::api;
 use crate::email::{ConfirmAddress, ForgotPassword};
 use crate::limits::FocusAt;
 use crate::ui::{CodeField, ErrorBox, focus_id, recovery_notice, run, run_code, value};
-use crate::{ctx, navigate, refresh_session};
+use crate::{ctx, navigate, session_changed};
 
 /// Under the sign-in heading, when the page asked for explains why: `/device`
 /// opened from `tunnel login` while signed out comes back to its code form.
@@ -52,7 +52,7 @@ pub fn SignIn() -> impl IntoView {
         run(error, busy, async move {
             api::post("/ui/api/login", &body).await?;
             password.set(String::new());
-            refresh_session().await;
+            session_changed().await;
             Ok(())
         });
     };
@@ -62,14 +62,14 @@ pub fn SignIn() -> impl IntoView {
         run_code(error, busy, code_error, "code", async move {
             let v = api::post("/ui/api/login/totp", &body).await?;
             recovery_notice(&v);
-            refresh_session().await;
+            session_changed().await;
             Ok(())
         });
     };
     let cancel = move |_| {
         spawn_local(async move {
             let _ = api::post("/ui/api/logout", &json!({})).await;
-            refresh_session().await;
+            session_changed().await;
         });
     };
     let back = move || forgot.set(false);
@@ -187,7 +187,7 @@ pub fn InvitePage() -> impl IntoView {
             if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
                 let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/account"));
             }
-            refresh_session().await;
+            session_changed().await;
             navigate("/account");
             recovery_notice(&v);
             Ok(())
@@ -322,7 +322,7 @@ mod tests {
     fn code_step_mount_schedules_focus_for_both_sign_in_and_pending_reload() {
         let signin = body(source(), "SignIn");
         let submit = &signin[signin.find("let submit =").unwrap()..signin.find("let submit_code").unwrap()];
-        assert!(submit.contains("refresh_session().await"));
+        assert!(submit.contains("session_changed().await"));
         assert!(!submit.contains("focus_") && !submit.contains("set_timeout("));
         // Schedule as the new route's code view is built, even if the page
         // first loads pending and no password has been submitted here.

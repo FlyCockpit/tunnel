@@ -107,8 +107,50 @@ const CONFIRMATIONS_PER_ADDRESS_PER_HOUR: u32 = 3;
 /// Device-login polls one address may make per minute: a CLI polls every
 /// few seconds, so this leaves room for several logins behind one NAT.
 const DEVICE_POLLS_PER_MIN: u32 = 60;
-/// Web UI session checks per address per minute (one per page load).
+/// Web UI session checks (one per page load) per minute: per signed-in
+/// session, per address for everyone else, …
 const SESSION_LOOKUPS_PER_MIN: u32 = 120;
+/// … and per address in all, so a team behind one NAT is not throttled by
+/// its own address while one address still cannot flood the lookups.
+const SESSION_LOOKUPS_PER_ADDRESS_PER_MIN: u32 = 600;
+
+/// Budgets for `GET /ui/api/session`. Signed-in browsers are counted per
+/// session, so colleagues behind one address do not share a budget; lookups
+/// without a session (no cookie, an unknown or ended one) share the address's
+/// smaller budget; and every lookup counts towards a per-address ceiling,
+/// checked before anything else (the session itself is not known yet).
+pub struct SessionLookups {
+    per_address: RateLimiter,
+    signed_out: RateLimiter,
+    per_session: Limiter<String>,
+}
+
+impl SessionLookups {
+    fn new() -> Self {
+        Self {
+            per_address: RateLimiter::new(SESSION_LOOKUPS_PER_ADDRESS_PER_MIN),
+            signed_out: RateLimiter::new(SESSION_LOOKUPS_PER_MIN),
+            per_session: Limiter::new(SESSION_LOOKUPS_PER_MIN),
+        }
+    }
+
+    /// Before the request is read: the address's ceiling. `Err` says how long
+    /// until it has budget again.
+    pub fn address(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.per_address.try_ip(ip)
+    }
+
+    /// Once the cookie is resolved: the session's own budget (`session_hash`,
+    /// a session that exists), else the address's budget for lookups
+    /// without one.
+    pub fn answer(&self, ip: Option<IpAddr>, session_hash: Option<String>) -> Result<(), Duration> {
+        match (session_hash, ip) {
+            (Some(hash), _) => self.per_session.try_key(hash),
+            (None, Some(ip)) => self.signed_out.try_ip(ip),
+            (None, None) => Ok(()),
+        }
+    }
+}
 
 /// Rate limiters and keys of the web UI.
 pub struct UiState {
@@ -127,9 +169,9 @@ pub struct UiState {
     pub device_code_limiter: RateLimiter,
     /// `/v1/device/token` polls per IP, counted before the body is read.
     pub device_token_limiter: RateLimiter,
-    /// `GET /ui/api/session` per IP (every page load asks it; each one costs
-    /// a session lookup).
-    pub session_lookup: RateLimiter,
+    /// `GET /ui/api/session` (every page load asks it; each one costs a
+    /// session lookup).
+    pub session_lookup: SessionLookups,
     /// "Forgot password?" per IP, and per name or address asked for.
     pub forgot_ip: RateLimiter,
     pub forgot_login: Limiter<String>,
@@ -161,7 +203,7 @@ impl UiState {
             device_lookup: Limiter::new(per_min),
             device_code_limiter: RateLimiter::new(per_min),
             device_token_limiter: RateLimiter::new(DEVICE_POLLS_PER_MIN),
-            session_lookup: RateLimiter::new(SESSION_LOOKUPS_PER_MIN),
+            session_lookup: SessionLookups::new(),
             forgot_ip: RateLimiter::new(per_min),
             forgot_login: Limiter::new(per_min),
             forgot_budget: Limiter::new(FORGOT_BUDGET_PER_MIN),
