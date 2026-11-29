@@ -17,7 +17,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   rate limits on `/v1/device/token` and `/ui/api/session` checked before any
   body is read (for session checks, the per-address ceiling; then a budget
   per signed-in session, or per address without one; refused session checks
-  carry `Retry-After`, and the web UI keeps its signed-in state on a failed
+  carry `Retry-After`, and the web UI keeps its signed-in state, header nav and user menu on a failed
   check, says why and retries). A connection left with
   only stalled responses gets a graceful close at once instead of after a
   further idle minute. The tunnel's Yamux window drops from 150 MiB to 56 MiB per

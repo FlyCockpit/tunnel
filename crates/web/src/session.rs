@@ -151,7 +151,8 @@ pub async fn session_changed() {
     // The account shown is not the one signed in any more: nobody is shown,
     // and its token is not sent, while the answer is on its way.
     api::set_csrf(None);
-    if c.session.with_untracked(|s| shows_someone(s.as_ref())) {
+    // Shown from a definite answer, or (the first lookup failed) from the hint.
+    if c.session.with_untracked(|s| shows_someone(s.as_ref())) || boot::remembered() {
         boot::remember(None);
         c.session.set(None);
     }
@@ -209,7 +210,11 @@ async fn ask() -> Asked {
             // The shell shows the scheduled retry, if there is one, whatever
             // this failure was (and so no Try again before it).
             let e = ApiError { retry_after: LOOKUPS.with_borrow(|l| l.wait(now)), ..e };
-            c.problem.set(Some(Problem::Lookup(e.clone())));
+            // A sign-out waiting for this answer is still what the user asked for.
+            let e2 = e.clone();
+            let problem =
+                if LOOKUPS.with_borrow(|l| l.sign_out_waits) { Problem::SignOut(e2) } else { Problem::Lookup(e2) };
+            c.problem.set(Some(problem));
             Asked::Failed(e)
         }
     }
@@ -247,7 +252,13 @@ async fn logout() {
 
 /// Signed out: load the start page afresh.
 fn start_afresh() {
+    // Answers to lookups sent before it (an Account refresh) must not bring
+    // the old account back while the start page loads.
+    LOOKUPS.with_borrow_mut(Lookups::change);
+    api::set_csrf(None);
     boot::remember(None);
+    // Nor its page and nav, if the start page is slow to come.
+    ctx().session.set(None);
     if let Some(w) = web_sys::window() {
         let _ = w.location().assign("/");
     }
@@ -314,7 +325,10 @@ mod tests {
         assert!(!ask.contains(".ok()") && !ask.contains("session.set(None)") && !ask.contains("remember(None)"));
         let failure = &ask[ask.find("Err(e) =>").unwrap()..];
         assert!(!failure.contains("session.set") && !failure.contains("remember(") && !failure.contains("set_csrf"));
-        assert!(failure.contains("c.problem.set(Some(Problem::Lookup(e.clone())))"));
+        assert!(failure.contains("c.problem.set(Some(problem))"));
+        assert!(failure.contains(
+            "if LOOKUPS.with_borrow(|l| l.sign_out_waits) { Problem::SignOut(e2) } else { Problem::Lookup(e2) }"
+        ));
         // Retries go through `Lookups` (tested below), at the server's time.
         assert!(
             failure.contains("l.refused(generation, now, secs)") && failure.contains("let now = js_sys::Date::now();")
@@ -330,9 +344,12 @@ mod tests {
         assert!(changed.find("Lookups::change").unwrap() < asked);
         // Before the lookup: the old token and account are gone (a slow answer shows nobody) …
         let before = &changed[..asked];
-        for forget in
-            ["api::set_csrf(None)", "shows_someone(s.as_ref())", "boot::remember(None)", "c.session.set(None)"]
-        {
+        for forget in [
+            "api::set_csrf(None)",
+            "shows_someone(s.as_ref())) || boot::remembered()",
+            "boot::remember(None)",
+            "c.session.set(None)",
+        ] {
             assert!(before.contains(forget), "{forget}");
         }
         // … and without an answer nobody is shown, signed out included.
@@ -452,7 +469,14 @@ mod tests {
             logout.contains("Ok(_) => start_afresh()")
                 && logout.contains("Err(e) => ctx().problem.set(Some(Problem::SignOut(e)))")
         );
-        assert!(body(src, "fn start_afresh()").contains("assign(\"/\")"));
+        let afresh = body(src, "fn start_afresh()");
+        assert!(afresh.contains("assign(\"/\")"));
+        let gone = afresh.find("boot::remember(None)").unwrap();
+        for drop in ["Lookups::change", "api::set_csrf(None)"] {
+            assert!(afresh.find(drop).unwrap() < gone, "{drop}");
+        }
+        let cleared = afresh.find("ctx().session.set(None)").unwrap();
+        assert!(gone < cleared && cleared < afresh.find("assign(\"/\")").unwrap(), "forgotten, then nobody shown");
         let ask = body(src, "async fn ask()");
         assert!(ask.contains("if sign_out_waits {\n                leptos::task::spawn_local(logout());"));
         let listen = body(src, "pub fn listen_for_sign_out()");

@@ -37,11 +37,17 @@ fn is_current(path: &str, href: &str) -> bool {
 /// in the user menu (static/menu.js).
 pub const NAV: [(&str, &str); 3] = [("/tunnels", "Tunnels"), ("/machines", "Machines"), ("/cli", "Get the CLI")];
 
+/// A definite answer decides; without one (the first lookup failed), the
+/// remembered account keeps its nav, and shell.js its menu (signing out
+/// included); pages wait for the answer (main.rs).
+fn shows_nav(session: Option<&crate::types::SessionInfo>) -> bool {
+    session.map_or_else(crate::boot::remembered, |s| s.user.is_some())
+}
+
 #[component]
 pub fn Shell(children: ChildrenFn) -> impl IntoView {
     let c = ctx();
-    let user = move || c.session.get().and_then(|s| s.user);
-    let signed_in = move || user().is_some();
+    let signed_in = move || c.session.with(|s| shows_nav(s.as_ref()));
     let abuse = move || c.session.get().and_then(|s| s.server.abuse_contact);
     let version = move || c.session.get().map(|s| s.server.version).unwrap_or_default();
     view! {

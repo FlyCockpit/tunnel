@@ -29,6 +29,16 @@ pub fn remember(session: Option<&SessionInfo>) {
     };
 }
 
+/// Whether shell.js holds a signed-in account (`data-boot-nav`, from the
+/// stored hint, then from `remember`): the shell shows its nav and menu by
+/// it until the first lookup brings a definite answer.
+pub fn remembered() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .is_some_and(|root| root.get_attribute("data-boot-nav").as_deref() == Some("in"))
+}
+
 /// Removes the first paint's copy of the shell. Called right after the real
 /// shell renders, in the same task, so no frame shows both or neither.
 pub fn remove() {
@@ -248,5 +258,29 @@ mod tests {
             let page = href.rsplit('/').next().unwrap();
             assert!(css.contains(&format!("html[data-boot-page=\"{page}\"] .boot .nav a[href=\"{href}\"]")), "{href}");
         }
+    }
+
+    /// e2e14-tun: a failed startup lookup (429, offline, 5xx) left the real
+    /// shell without nav or menu, so nobody could sign out or move on.
+    #[test]
+    fn without_an_answer_the_shell_keeps_the_remembered_nav_and_menu() {
+        let ui = code(include_str!("ui.rs"));
+        assert!(ui.contains("let signed_in = move || c.session.with(|s| shows_nav(s.as_ref()));"));
+        assert!(ui.contains("session.map_or_else(crate::boot::remembered, |s| s.user.is_some())"));
+        assert!(ui.contains("<Show when=signed_in>\n                <nav class=\"nav\" aria-label=\"Main\">"));
+        let boot = code(include_str!("boot.rs"));
+        assert!(boot.contains("root.get_attribute(\"data-boot-nav\").as_deref() == Some(\"in\")"));
+        // shell.js starts from the hint, keeps the flag in step with every
+        // answer, and draws into the real shell whatever the lookup brings.
+        assert!(SHELL_JS.contains("let who = signedIn && { role: signedIn[1], name: signedIn[2], email: \"\" };"));
+        let api = &SHELL_JS[SHELL_JS.find("globalThis.tunnelShell = {").unwrap()..];
+        let remember = &api[..api.find("forget:").unwrap()];
+        let forget = &api[api.find("forget:").unwrap()..];
+        assert!(remember.contains("root.dataset.bootNav = \"in\";"));
+        assert!(forget.contains("root.dataset.bootNav = \"none\";"));
+        assert!(api.trim_end().ends_with("draw();\n})();"));
+        // Pages still wait for a definite answer (session.rs checks the route gate).
+        let app = code(include_str!("main.rs"));
+        assert!(app.contains("c.session.with_untracked(Option::is_some).then(|| pages::route(c.path.get()))"));
     }
 }

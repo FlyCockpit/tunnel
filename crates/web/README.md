@@ -79,7 +79,12 @@ wasm loads. `static/shell.js` runs before the first paint and picks what the
 copy shows from the `tunnel-shell` hint (`<role>:<username>`, nothing
 secret; `src/boot.rs` writes it on every session check and clears it on
 sign-out). The app removes the copy in the same task in which it renders the
-real shell. `src/boot.rs` tests that the copy's nav is `ui::NAV`, which the
+real shell. If that first session lookup gets no answer (too many checks,
+offline, a server error), the real shell still shows the remembered nav and
+user menu (without the email, which is not stored) beside the retry alert,
+so Sign out and the links keep working; no page renders until a lookup
+answers, and Sign out waits for that answer (the alert says so) because it
+needs the session's token. `src/boot.rs` tests that the copy's nav is `ui::NAV`, which the
 real shell renders from; change both together. The font is preloaded and
 `font-display: optional`, so text never reflows under the reader.
 

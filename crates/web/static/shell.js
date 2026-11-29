@@ -30,7 +30,10 @@
   // Names only ever go in as text.
   const menuJs = "/assets/menu.js";
   let menu = null;
-  let who = null;
+  // Until the UI has an answer (or when its first lookup failed), the menu
+  // is the remembered account's, without the email (it is not stored): Sign
+  // out stays reachable, and the app gates every page on a definite answer.
+  let who = signedIn && { role: signedIn[1], name: signedIn[2], email: "" };
   let drawn = null;
   let waiting = null;
   let pending = null;
@@ -145,6 +148,7 @@
         localStorage.setItem(key, `${role}:${name}`);
       } catch {}
       who = { role, name, email };
+      root.dataset.bootNav = "in";
       draw();
     },
     forget: () => {
@@ -152,7 +156,10 @@
         localStorage.removeItem(key);
       } catch {}
       who = null;
+      root.dataset.bootNav = "none";
       draw();
     },
   };
+  // Into the UI's shell as soon as it renders, whatever its first lookup brings.
+  draw();
 })();
