@@ -1,4 +1,5 @@
 //! Fixed-window rate limiters, per IP or per any key (e.g. a username).
+//! At capacity, the oldest windows are evicted to admit new keys.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -10,8 +11,7 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// Above this many tracked addresses, stale windows are dropped, at most once per `PRUNE_EVERY`.
 const PRUNE_ABOVE: usize = 10_000;
 const PRUNE_EVERY: Duration = Duration::from_secs(10);
-/// Hard cap on tracked addresses. When it is full of live windows, new
-/// addresses are refused (fail closed) rather than growing without bound.
+/// Hard cap on tracked addresses; the oldest windows are evicted in batches.
 const MAX_TRACKED: usize = 100_000;
 
 /// Per-IP limiter (IPv6 per /64).
@@ -21,6 +21,7 @@ pub struct Limiter<K> {
     per_min: u32,
     /// How long one budget lasts (a minute unless made with `per_hour`).
     window: Duration,
+    max_tracked: usize,
     windows: Mutex<Windows<K>>,
 }
 
@@ -42,6 +43,7 @@ impl<K: Hash + Eq> Limiter<K> {
         Self {
             per_min,
             window: WINDOW,
+            max_tracked: MAX_TRACKED,
             windows: Mutex::new(Windows { map: HashMap::new(), last_prune: Instant::now() }),
         }
     }
@@ -63,8 +65,23 @@ impl<K: Hash + Eq> Limiter<K> {
             w.map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
             w.last_prune = now;
         }
-        if w.map.len() >= MAX_TRACKED && !w.map.contains_key(&key) {
-            return false;
+        if w.map.len() >= self.max_tracked && !w.map.contains_key(&key) {
+            let count = (self.max_tracked / 10).max(1);
+            let mut starts: Vec<_> = w.map.values().map(|(start, _)| *start).collect();
+            let (_, cutoff, _) = starts.select_nth_unstable_by_key(count - 1, |start| *start);
+            let cutoff = *cutoff;
+            let older = starts.iter().filter(|start| **start < cutoff).count();
+            let mut tied = count - older;
+            w.map.retain(|_, (start, _)| {
+                if *start < cutoff {
+                    false
+                } else if *start == cutoff && tied > 0 {
+                    tied -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         let entry = w.map.entry(key).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
@@ -80,7 +97,7 @@ impl<K: Hash + Eq> Limiter<K> {
 
 /// IPv4-mapped addresses count as IPv4 (the listener binds `[::]`), and IPv6
 /// clients are bucketed per /64 since one host typically owns the whole prefix.
-fn bucket(ip: IpAddr) -> IpAddr {
+pub(crate) fn bucket(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut seg = v6.segments();
@@ -94,6 +111,31 @@ fn bucket(ip: IpAddr) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_table_evicts_oldest_windows_and_stays_bounded() {
+        let mut rl = Limiter::new(1);
+        rl.max_tracked = 10;
+        let now = Instant::now();
+        {
+            let mut windows = rl.windows.lock().unwrap();
+            for key in 0..10 {
+                windows.map.insert(key, (now - Duration::from_secs(10 - key), 1));
+            }
+        }
+        assert!(rl.check_key(10));
+        {
+            let windows = rl.windows.lock().unwrap();
+            assert!(!windows.map.contains_key(&0));
+            assert!(windows.map.contains_key(&9));
+            assert_eq!(windows.map.len(), 10);
+        }
+        assert!(!rl.check_key(9));
+        for key in 11..100 {
+            assert!(rl.check_key(key));
+            assert!(rl.windows.lock().unwrap().map.len() <= rl.max_tracked);
+        }
+    }
 
     #[test]
     fn limits_per_window() {

@@ -37,6 +37,7 @@ use crate::state::AppState;
 use crate::tokens::{self, now};
 use crate::util::{Body, full, json_response};
 
+pub mod body;
 mod client_routes;
 pub mod device;
 mod service_routes;
@@ -61,10 +62,9 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<crate::util::BoxError>,
 {
-    let router: Router = ROUTER.clone().with_state(state);
-    let resp = match router.oneshot(req.map(axum::body::Body::new)).await {
+    let resp = match route_bounded(state, req).await {
         Ok(resp) => resp,
-        Err(never) => match never {},
+        Err(e) => e.into_response(),
     };
     // axum's body is `!Sync` and `util::Body` requires `Sync`. API responses
     // are small JSON documents, so collecting them is cheaper than a wrapper.
@@ -77,6 +77,22 @@ where
                 ErrorBody { error: ErrorDetail { code: "internal".into(), message: "Internal server error".into() } };
             json_response(StatusCode::INTERNAL_SERVER_ERROR, &body)
         }
+    }
+}
+
+/// Rate limits that need no body first, then the body (bounded), then the router.
+async fn route_bounded<B>(state: Arc<AppState>, req: Request<B>) -> ApiResult<AxumResponse>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<crate::util::BoxError>,
+{
+    let ip = req.extensions().get::<PeerAddr>().map(|p| p.0.ip());
+    device::limit_before_body(&state, req.method(), req.uri().path(), ip)?;
+    let (req, _in_flight) = body::read(&state, req).await?;
+    let router: Router = ROUTER.clone().with_state(state);
+    match router.oneshot(req).await {
+        Ok(resp) => Ok(resp),
+        Err(never) => match never {},
     }
 }
 

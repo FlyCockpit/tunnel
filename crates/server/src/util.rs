@@ -20,6 +20,36 @@ pub fn incoming(body: Incoming) -> Body {
     body.map_err(|e| Box::new(e) as BoxError).boxed()
 }
 
+/// Why [`collect_bounded`] gave up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unbounded {
+    TooLarge,
+    Unreadable,
+}
+
+/// A request body read whole, at most `limit` bytes. Every chunk is copied
+/// into one buffer and let go at once, so a body of tiny frames costs its
+/// bytes, not a descriptor per frame.
+pub async fn collect_bounded<B>(body: B, limit: usize) -> Result<Bytes, Unbounded>
+where
+    B: http_body::Body<Data = Bytes>,
+{
+    if body.size_hint().lower() > limit as u64 {
+        return Err(Unbounded::TooLarge);
+    }
+    let mut body = std::pin::pin!(body);
+    let mut buf = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|_| Unbounded::Unreadable)?.into_data() {
+            if buf.len() + data.len() > limit {
+                return Err(Unbounded::TooLarge);
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf.freeze())
+}
+
 pub fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response<Body> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()

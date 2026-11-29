@@ -229,6 +229,53 @@ unaffected).
 
 The client reads `TUNNEL_TOKEN`, `TUNNEL_SERVER`, `TUNNEL_ICE_FILE` and `TUNNEL_ICE_PORT`; see the [client README](crates/client/README.md#environment).
 
+### Resource limits
+
+Anyone can reach a public preview, so the public listeners bound what one
+client can hold:
+
+- **Connections:** at most `limits.max_connections` (8192) open on `:443`
+  and `:80` together, and `limits.max_connections_per_ip` (256) per address
+  (IPv6 per /64). Over either, a new connection is closed at once. Size
+  `max_connections` to your memory with what one connection can make the
+  server hold: unread request data up to its HTTP/2 connection window (512
+  KiB, at most 256 KiB per stream) or the HTTP/1.1 buffer (64 KiB); for each
+  response waiting for the visitor (up to 100 per HTTP/2 connection), about 64
+  KiB of send buffer plus the chunk being sent (proxied chunks are at most
+  the tunnel window, 256 KiB); plus headers and framing. Proxied requests
+  and API bodies have their own budgets below.
+- **Time:** request headers within 30 seconds; a connection with no request,
+  response or WebSocket in progress is closed after 60 seconds (HTTP/2 gets
+  `GOAWAY` first); HTTP/2 pings every 30 seconds find dead peers.
+- **API and web UI bodies:** at most 256 KiB, arriving within 10 seconds, and
+  at most 1024 being read or handled at once (32 per address; more get a
+  503).
+- **Slow readers:** a response the visitor stops reading for 60 seconds (its
+  TCP or HTTP/2 window stays full) is aborted, which releases the tunnel
+  stream and its buffer; a connection left with more than 8 such responses
+  is closed. A quiet origin (SSE, long polls) is not a slow reader. An
+  upload to a preview that sends nothing for 60 seconds while the app is
+  reading it is cut.
+- **Proxy buffers:** each proxied request or WebSocket in progress may buffer
+  up to 320 KiB (its tunnel stream's 256 KiB window and 64 KiB of HTTP/2
+  send buffer). `limits.proxy_memory_mib` (512) caps that server-wide (about
+  1600 at once; more get a 503 "Server busy"), `limits.max_proxy_requests_per_ip`
+  (256) caps one visitor address, and each tunnel takes at most 128. An
+  upload holds its place until both it and the response are done. On top of
+  that budget, a tunnel connection's streams can grow into 8 MiB more between
+  them while their readers keep up, so large downloads stay fast over long
+  round trips (one stream: about 43 MB/s at 100 ms instead of 2.5 MB/s); a
+  visitor who reads fast and then stops can pin that 8 MiB per connected
+  tunnel until the slow-reader limit cuts it.
+- **Rate limits** (per address, per minute, counted before the body is read):
+  `/v1/device/code` (`limits.login_rate_per_min`), `/v1/device/token` (60,
+  answered with RFC 8628 `slow_down`) and `GET /ui/api/session` (120). The
+  limiters track at most 100,000 addresses or keys each and drop the oldest
+  windows first when full.
+
+`tunnel_connections_refused_total` and `tunnel_proxy_refused_total` on the
+metrics endpoint count what these limits turned away.
+
 ### Web UI, accounts and hosts
 
 The web UI lives on its own host, `ui_host`, and is off until that is set.
@@ -460,6 +507,11 @@ retried. Email addresses are personal data: backups contain them.
 
 ### WebRTC
 
+WebRTC is off by default. Before enabling it on a public server, review the
+per-tunnel and per-source allocation quotas and per-relay bandwidth limit below,
+along with `webrtc.relay_min_port` and `webrtc.relay_max_port`: every allocation
+uses this server's bandwidth and ports.
+
 `setup --webrtc true` turns on the built-in STUN/TURN relay (no coturn,
 works rootless). It listens on UDP and TCP 3478 and takes TURN over TLS on 443
 (SNI `turn.<host>`, covered by the wildcard certificate and DNS record). Relays
@@ -617,8 +669,10 @@ before it sees the failure; nothing the origin sends later does.
 
 In link mode the 401 says only to open the preview from the link. The gate's
 pages (sign-in, 401, errors) carry the Tunnel logo with a padlock as an
-inline icon, so a browser never asks a preview for `/favicon.ico` before
-sign-in (that request would stop at the gate anyway).
+icon served from a fixed `/__tunnel/gate-icon-<hash>` path on every host
+(cached for a year, never behind the gate), so a browser never asks a
+preview for `/favicon.ico` before sign-in (that request would stop at the
+gate anyway).
 
 Sign-in lives only on the zone host: `/__access/...` for links and `/__login`
 for passwords. These routes are absent on preview hosts, keeping preview service

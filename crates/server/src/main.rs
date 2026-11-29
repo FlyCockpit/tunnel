@@ -1,9 +1,11 @@
 mod accounts;
 mod addresses;
+mod admission;
 mod api;
 mod cli;
 mod clients;
 mod config;
+mod conn_watch;
 mod control;
 mod db;
 mod device_logins;

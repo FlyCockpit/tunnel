@@ -425,17 +425,23 @@ pub struct LoginForm {
     pub next: String,
 }
 
-/// Read a login form body, bounded in size and time. `Err` is the page to show.
-pub async fn read_login_form(body: hyper::body::Incoming) -> Result<LoginForm, (StatusCode, &'static str)> {
-    use http_body_util::BodyExt;
-    let raw =
-        match tokio::time::timeout(LOGIN_BODY_DEADLINE, http_body_util::Limited::new(body, LOGIN_BODY_LIMIT).collect())
-            .await
-        {
-            Ok(Ok(b)) => b.to_bytes(),
-            Ok(Err(_)) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "The form was too large.")),
-            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "The form took too long to arrive.")),
-        };
+/// Read a login form body from `ip`, bounded in size and time and holding a
+/// place in the server's body budget (returned: keep it while the login is
+/// handled). `Err` is the page to show.
+pub async fn read_login_form(
+    state: &AppState,
+    ip: std::net::IpAddr,
+    body: hyper::body::Incoming,
+) -> Result<(LoginForm, crate::admission::Permit), (StatusCode, &'static str)> {
+    use crate::util::{Unbounded, collect_bounded};
+    let busy = (StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Try again in a moment.");
+    let permit = state.admit_body(ip).map_err(|_| busy)?;
+    let raw = match tokio::time::timeout(LOGIN_BODY_DEADLINE, collect_bounded(body, LOGIN_BODY_LIMIT)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(Unbounded::TooLarge)) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "The form was too large.")),
+        Ok(Err(Unbounded::Unreadable)) => return Err((StatusCode::BAD_REQUEST, "The form could not be read.")),
+        Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "The form took too long to arrive.")),
+    };
     let mut form =
         LoginForm { to: String::new(), username: String::new(), password: String::new(), next: String::new() };
     for (k, v) in url::form_urlencoded::parse(&raw) {
@@ -448,7 +454,7 @@ pub async fn read_login_form(body: hyper::body::Incoming) -> Result<LoginForm, (
         }
     }
     form.next = safe_next(&form.next);
-    Ok(form)
+    Ok((form, permit))
 }
 
 /// How a password login ended.

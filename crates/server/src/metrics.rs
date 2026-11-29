@@ -47,6 +47,10 @@ pub struct Metrics {
     access_redemptions: AtomicU64,
     access_failures: AtomicU64,
     requests: AtomicU64,
+    /// Public connections closed at accept (`limits.max_connections*`).
+    connections_refused: AtomicU64,
+    /// Proxied requests answered 503 over the buffer budget or an address's share.
+    proxy_refused: AtomicU64,
 }
 
 impl Metrics {
@@ -78,6 +82,16 @@ impl Metrics {
     /// An access link or password login was refused.
     pub fn access_failed(&self) {
         self.access_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A public connection was closed at accept (over a connection limit).
+    pub fn connection_refused(&self) {
+        self.connections_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A proxied request was refused over the buffer budget.
+    pub fn proxy_refused(&self) {
+        self.proxy_refused.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A proxied visitor request or WebSocket started.
@@ -121,6 +135,10 @@ impl Metrics {
         let _ = writeln!(out, "tunnel_lookups_shed_total {}", self.lookups_shed.load(Ordering::Relaxed));
         let _ = writeln!(out, "# TYPE tunnel_access_cuts_total counter");
         let _ = writeln!(out, "tunnel_access_cuts_total {}", self.access_cuts.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# TYPE tunnel_connections_refused_total counter");
+        let _ = writeln!(out, "tunnel_connections_refused_total {}", self.connections_refused.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# TYPE tunnel_proxy_refused_total counter");
+        let _ = writeln!(out, "tunnel_proxy_refused_total {}", self.proxy_refused.load(Ordering::Relaxed));
         let _ = writeln!(out, "# TYPE tunnel_turn_allocations gauge");
         let _ = writeln!(out, "tunnel_turn_allocations {}", self.turn.allocations());
         let _ = writeln!(out, "# TYPE tunnel_access_redemptions_total counter");

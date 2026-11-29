@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use tunnel_protocol::CloseReason;
 
+use crate::admission::{Admission, Permit, Refused};
 use crate::config::Config;
 use crate::db::{Db, DeleteOutcome, TunnelLookup};
 use crate::metrics::Metrics;
@@ -102,6 +104,12 @@ const ADDRESS_CHANGES_PER_HOUR: u32 = 10;
 /// members cannot flood someone else's mailbox, alone or together).
 const CONFIRMATIONS_PER_ADDRESS_PER_HOUR: u32 = 3;
 
+/// Device-login polls one address may make per minute: a CLI polls every
+/// few seconds, so this leaves room for several logins behind one NAT.
+const DEVICE_POLLS_PER_MIN: u32 = 60;
+/// Web UI session checks per address per minute (one per page load).
+const SESSION_LOOKUPS_PER_MIN: u32 = 120;
+
 /// Rate limiters and keys of the web UI.
 pub struct UiState {
     pub keys: Option<crate::seal::Keys>,
@@ -117,6 +125,11 @@ pub struct UiState {
     /// Device user-code lookups, per user (they are guessable only by brute force).
     pub device_lookup: Limiter<String>,
     pub device_code_limiter: RateLimiter,
+    /// `/v1/device/token` polls per IP, counted before the body is read.
+    pub device_token_limiter: RateLimiter,
+    /// `GET /ui/api/session` per IP (every page load asks it; each one costs
+    /// a session lookup).
+    pub session_lookup: RateLimiter,
     /// "Forgot password?" per IP, and per name or address asked for.
     pub forgot_ip: RateLimiter,
     pub forgot_login: Limiter<String>,
@@ -147,6 +160,8 @@ impl UiState {
             reauth: Limiter::new(per_min),
             device_lookup: Limiter::new(per_min),
             device_code_limiter: RateLimiter::new(per_min),
+            device_token_limiter: RateLimiter::new(DEVICE_POLLS_PER_MIN),
+            session_lookup: RateLimiter::new(SESSION_LOOKUPS_PER_MIN),
             forgot_ip: RateLimiter::new(per_min),
             forgot_login: Limiter::new(per_min),
             forgot_budget: Limiter::new(FORGOT_BUDGET_PER_MIN),
@@ -172,6 +187,13 @@ pub struct AppState {
     pub access_limiter: RateLimiter,
     /// Web UI keys and limiters.
     pub ui: UiState,
+    /// Open public connections (`limits.max_connections*`).
+    connections: Arc<Admission>,
+    /// Proxied requests and WebSockets in progress, server-wide (the
+    /// `limits.proxy_memory_mib` budget) and per visitor address.
+    proxy_streams: Arc<Admission>,
+    /// API and web UI request bodies being read or handled (`api::body`).
+    body_reads: Arc<Admission>,
     tunnel_cache: Cache<Arc<TunnelLookup>>,
     session_cache: Cache<Grants>,
     visitor_lookups: tokio::sync::Semaphore,
@@ -186,6 +208,13 @@ const TOKEN_LOCK_SHARDS: usize = 64;
 impl AppState {
     pub fn new(config: Config, db: Db, certs: Arc<CertStore>) -> Arc<Self> {
         let access_limiter = RateLimiter::new(config.limits.access_rate_per_min);
+        let limits = &config.limits;
+        let connections = crate::admission::Admission::new(limits.max_connections, limits.max_connections_per_ip);
+        let proxy_streams = crate::admission::Admission::new(
+            // At least one, so a tiny budget never reads as "unbounded" (0).
+            ((limits.proxy_memory_mib << 20) / crate::admission::PROXY_BYTES_PER_STREAM).max(1),
+            limits.max_proxy_requests_per_ip,
+        );
         db.set_limit_defaults(crate::limits::Defaults::new(&config.limits));
         Arc::new(Self {
             ui: UiState::new(&config),
@@ -197,12 +226,33 @@ impl AppState {
             metrics: Metrics::default(),
             traffic: Arc::new(crate::traffic::Traffic::default()),
             access_limiter,
+            connections,
+            proxy_streams,
+            body_reads: crate::admission::Admission::new(
+                crate::admission::BODIES_IN_FLIGHT,
+                crate::admission::BODIES_IN_FLIGHT_PER_IP,
+            ),
             tunnel_cache: Cache::new(TUNNEL_CACHE_TTL),
             session_cache: Cache::new(SESSION_CACHE_TTL),
             visitor_lookups: tokio::sync::Semaphore::new(VISITOR_LOOKUPS),
             turn: std::sync::OnceLock::new(),
             token_locks: (0..TOKEN_LOCK_SHARDS).map(|_| tokio::sync::Mutex::new(())).collect(),
         })
+    }
+
+    /// A public connection from `ip`, within `limits.max_connections*`.
+    pub fn admit_connection(&self, ip: IpAddr) -> Result<Permit, Refused> {
+        self.connections.try_admit(ip)
+    }
+
+    /// A proxied request or WebSocket from `ip`, within the proxy buffer budget.
+    pub fn admit_proxy_stream(&self, ip: IpAddr) -> Result<Permit, Refused> {
+        self.proxy_streams.try_admit(ip)
+    }
+
+    /// An API or web UI request body from `ip`, being read or handled.
+    pub fn admit_body(&self, ip: IpAddr) -> Result<Permit, Refused> {
+        self.body_reads.try_admit(ip)
     }
 
     /// Held while a tunnel's token is rotated and while a connection checks

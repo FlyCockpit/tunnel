@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tunnel_protocol::CONNECT_PATH;
 
+use crate::conn_watch::{ConnWatch, Limit, Timeouts};
 use crate::sni::{self, SniPeek};
 use crate::state::AppState;
 use crate::util::{Body, BoxError, empty, request_host, text_response};
@@ -25,6 +26,18 @@ const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// HTTP/2 pings on an otherwise quiet connection find dead peers that still
+/// hold streams open.
+const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+const H2_MAX_STREAMS: u32 = 100;
+/// Request data a visitor may send ahead of the server reading it, per
+/// HTTP/2 connection and stream (hyper's defaults are 1 MiB / 1 MiB-ish), and
+/// HTTP/1.1's read and write buffers (hyper's default ~400 KiB): what one
+/// connection can make the server hold, whatever it sends.
+const H2_CONNECTION_WINDOW: u32 = 512 * 1024;
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+const H1_MAX_BUFFER: usize = 64 * 1024;
 
 /// Lowercased names used for routing, computed once.
 struct Hosts {
@@ -52,8 +65,10 @@ impl Hosts {
         }
     }
 
+    /// The one DNS label in front of the zone (`3000-abcdefghij`), never
+    /// anything a raw `Host` header could smuggle in (dots, slashes, `@`).
     fn preview_label<'a>(&self, host: &'a str) -> Option<&'a str> {
-        host.strip_suffix(&self.zone_suffix).filter(|l| !l.is_empty())
+        host.strip_suffix(&self.zone_suffix).filter(|l| is_dns_label(l))
     }
 
     fn is_ours(&self, host: &str) -> bool {
@@ -65,13 +80,38 @@ impl Hosts {
     }
 }
 
+/// 1–63 lowercase letters, digits and inner hyphens (hosts are lowercased).
+fn is_dns_label(label: &str) -> bool {
+    let b = label.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+/// A connection over `limits.max_connections*` is closed at once.
+fn admit(state: &AppState, peer: SocketAddr) -> Option<crate::admission::Permit> {
+    match state.admit_connection(peer.ip()) {
+        Ok(permit) => Some(permit),
+        Err(refused) => {
+            state.metrics.connection_refused();
+            tracing::debug!(%peer, ?refused, "connection refused over the connection limit");
+            None
+        }
+    }
+}
+
 pub async fn run_https(state: Arc<AppState>) -> anyhow::Result<()> {
     let addr = state.config.listen_https;
     let listener = TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+    tracing::info!(%addr, "https listener started");
+    serve_https(state, listener).await
+}
+
+async fn serve_https(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(Arc::new(tls::server_config(state.certs.clone())));
     let turn_acceptor = TlsAcceptor::from(Arc::new(tls::turn_server_config(state.certs.clone())));
     let hosts = Arc::new(Hosts::new(&state));
-    tracing::info!(%addr, "https listener started");
 
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -84,12 +124,14 @@ pub async fn run_https(state: Arc<AppState>) -> anyhow::Result<()> {
             }
         };
         let peer = canonical(peer);
+        let Some(permit) = admit(&state, peer) else { continue };
         let state = state.clone();
         let acceptor = acceptor.clone();
         let turn_acceptor = turn_acceptor.clone();
         let hosts = hosts.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_https_conn(state, acceptor, turn_acceptor, hosts, tcp, peer).await {
+            let conn = HttpsConn { state, acceptor, turn_acceptor, hosts, peer };
+            if let Err(e) = conn.serve(tcp, permit).await {
                 tracing::debug!(%peer, error = %e, "https connection ended with error");
             }
         });
@@ -101,46 +143,91 @@ fn canonical(peer: SocketAddr) -> SocketAddr {
     SocketAddr::new(peer.ip().to_canonical(), peer.port())
 }
 
-async fn serve_https_conn(
+/// One accepted `:443` connection.
+struct HttpsConn {
     state: Arc<AppState>,
     acceptor: TlsAcceptor,
     turn_acceptor: TlsAcceptor,
     hosts: Arc<Hosts>,
-    tcp: TcpStream,
     peer: SocketAddr,
-) -> Result<(), BoxError> {
-    let _ = tcp.set_nodelay(true);
+}
 
-    let webrtc = &state.config.webrtc;
-    if let (true, Some(relay)) = (webrtc.enabled, state.turn.get()) {
-        let to_turn = match sni::peek_sni(&tcp, SNI_PEEK_TIMEOUT).await? {
-            SniPeek::Sni(name) => name == hosts.turn,
-            SniPeek::NoSni => webrtc.passthrough_no_sni,
-            SniPeek::NotTls => return Ok(()),
-        };
-        if to_turn {
-            // TURN over TLS: same certificate, no ALPN (TURN clients send none
-            // or `stun.turn`, which an h2/http1.1 list would refuse).
-            let local = tcp.local_addr()?;
-            let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, turn_acceptor.accept(tcp)).await??;
-            relay.serve_stream(tls, local, peer).await;
-            return Ok(());
+impl HttpsConn {
+    async fn serve(self, tcp: TcpStream, permit: crate::admission::Permit) -> Result<(), BoxError> {
+        let Self { state, acceptor, turn_acceptor, hosts, peer } = self;
+        let _ = tcp.set_nodelay(true);
+
+        let webrtc = &state.config.webrtc;
+        if let (true, Some(relay)) = (webrtc.enabled, state.turn.get()) {
+            let to_turn = match sni::peek_sni(&tcp, SNI_PEEK_TIMEOUT).await? {
+                SniPeek::Sni(name) => name == hosts.turn,
+                SniPeek::NoSni => webrtc.passthrough_no_sni,
+                SniPeek::NotTls => return Ok(()),
+            };
+            if to_turn {
+                // TURN over TLS: same certificate, no ALPN (TURN clients send none
+                // or `stun.turn`, which an h2/http1.1 list would refuse).
+                let local = tcp.local_addr()?;
+                let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, turn_acceptor.accept(tcp)).await??;
+                relay.serve_stream(tls, local, peer).await;
+                drop(permit);
+                return Ok(());
+            }
         }
+
+        let tcp = crate::admission::Held::new(tcp, permit);
+        let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await??;
+        serve_watched(tls, ConnWatch::new(Timeouts::default()), move |req| {
+            let state = state.clone();
+            let hosts = hosts.clone();
+            async move { route(state, &hosts, peer, req).await }
+        })
+        .await
     }
+}
 
-    let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await??;
-
-    let svc = service_fn(move |req: Request<Incoming>| {
-        let state = state.clone();
-        let hosts = hosts.clone();
-        async move { Ok::<_, Infallible>(route(state, &hosts, peer, req).await) }
+/// Serve HTTP/1.1 and HTTP/2 on `io` under `watch` (idle and stalled-visitor
+/// limits, see `conn_watch`). Requests carry the watch so a WebSocket can
+/// keep the connection active.
+async fn serve_watched<I, F, Fut>(io: I, watch: Arc<ConnWatch>, handler: F) -> Result<(), BoxError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response<Body>> + Send + 'static,
+{
+    let handler = Arc::new(handler);
+    let svc_watch = watch.clone();
+    let svc = service_fn(move |mut req: Request<Incoming>| {
+        let watch = svc_watch.clone();
+        req.extensions_mut().insert(watch.clone());
+        let routed = handler(req);
+        async move { Ok::<_, Infallible>(watch.respond(routed).await) }
     });
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
-    // RFC 8441 Extended CONNECT carries HTTP/2 WebSockets.
-    builder.http2().timer(TokioTimer::new()).enable_connect_protocol();
-    builder.serve_connection_with_upgrades(TokioIo::new(tls), svc).await
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT).max_buf_size(H1_MAX_BUFFER);
+    builder
+        .http2()
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .timer(TokioTimer::new())
+        // RFC 8441 Extended CONNECT carries HTTP/2 WebSockets.
+        .enable_connect_protocol()
+        .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT)
+        .max_concurrent_streams(H2_MAX_STREAMS)
+        .max_send_buf_size(crate::admission::H2_SEND_BUFFER);
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        out = conn.as_mut() => return out,
+        limit = watch.until_limit() => if limit == Limit::Drop { return Ok(()) },
+    }
+    conn.as_mut().graceful_shutdown();
+    tokio::select! {
+        out = conn.as_mut() => out,
+        () = watch.closing() => Ok(()),
+    }
 }
 
 /// Route by `Host`, not SNI: HTTP/2 clients may coalesce connections across
@@ -154,6 +241,10 @@ async fn route(state: Arc<AppState>, hosts: &Hosts, peer: SocketAddr, req: Reque
 }
 
 async fn route_host(state: Arc<AppState>, hosts: &Hosts, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
+    // The status pages' icon, on every host, never behind a gate.
+    if let Some(icon) = pages::icon(&req) {
+        return icon;
+    }
     let Some(host) = request_host(&req) else {
         return pages::not_found();
     };
@@ -180,11 +271,15 @@ async fn route_host(state: Arc<AppState>, hosts: &Hosts, peer: SocketAddr, req: 
 pub async fn run_http_redirect(state: Arc<AppState>) -> anyhow::Result<()> {
     let addr = state.config.listen_http;
     let listener = TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
-    let hosts = Arc::new(Hosts::new(&state));
     tracing::info!(%addr, "http redirect listener started");
+    serve_http_redirect(state, listener).await
+}
+
+async fn serve_http_redirect(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
+    let hosts = Arc::new(Hosts::new(&state));
 
     loop {
-        let (tcp, _) = match listener.accept().await {
+        let (tcp, peer) = match listener.accept().await {
             Ok(conn) => conn,
             Err(e) => {
                 tracing::warn!(error = %e, "accept failed");
@@ -192,17 +287,35 @@ pub async fn run_http_redirect(state: Arc<AppState>) -> anyhow::Result<()> {
                 continue;
             }
         };
+        let Some(permit) = admit(&state, canonical(peer)) else { continue };
         let hosts = hosts.clone();
         tokio::spawn(async move {
+            let watch = ConnWatch::new(Timeouts::default());
+            let svc_watch = watch.clone();
             let svc = service_fn(move |req: Request<Incoming>| {
                 let resp = redirect(&hosts, &req);
-                async move { Ok::<_, Infallible>(resp) }
+                let watch = svc_watch.clone();
+                async move { Ok::<_, Infallible>(watch.respond(async { resp }).await) }
             });
-            let result = hyper::server::conn::http1::Builder::new()
+            let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(tcp), svc)
-                .await;
+                .max_buf_size(H1_MAX_BUFFER)
+                .serve_connection(TokioIo::new(crate::admission::Held::new(tcp, permit)), svc);
+            tokio::pin!(conn);
+            let result = tokio::select! {
+                out = conn.as_mut() => out,
+                limit = watch.until_limit() => match limit {
+                    Limit::Drop => Ok(()),
+                    Limit::Idle => {
+                        conn.as_mut().graceful_shutdown();
+                        tokio::select! {
+                            out = conn.as_mut() => out,
+                            () = watch.closing() => Ok(()),
+                        }
+                    }
+                },
+            };
             if let Err(e) = result {
                 tracing::debug!(error = %e, "http connection ended with error");
             }
@@ -225,6 +338,10 @@ fn redirect<B>(hosts: &Hosts, req: &Request<B>) -> Response<Body> {
 }
 
 #[cfg(test)]
+#[path = "listener_limit_tests.rs"]
+mod limit_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::db::{Access, AccessMode, Db, HostHeaderMode, NewTunnel, TunnelRow};
@@ -233,11 +350,15 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tunnel_protocol::ACCESS_TOKEN_PREFIX;
 
-    const ID: &str = "abcdefghij";
-    const PREVIEW: &str = "3000-abcdefghij.previews.example.com";
+    pub(super) const ID: &str = "abcdefghij";
+    pub(super) const PREVIEW: &str = "3000-abcdefghij.previews.example.com";
     const HSTS: &str = "max-age=31536000";
 
     pub(crate) fn test_state(parents: &[&str]) -> Arc<AppState> {
+        test_state_with(parents, |_| {})
+    }
+
+    pub(crate) fn test_state_with(parents: &[&str], edit: impl FnOnce(&mut crate::config::Config)) -> Arc<AppState> {
         let mut config: crate::config::Config = toml::from_str(
             r#"
 ui_secret = "public-test-fixture-server-secret-0123456789"
@@ -256,6 +377,7 @@ zone = "example.com"
         )
         .unwrap();
         config.frame_ancestors = parents.iter().map(|s| s.to_string()).collect();
+        edit(&mut config);
         AppState::new(
             config,
             Db::open(std::path::Path::new(":memory:")).unwrap(),
@@ -518,11 +640,11 @@ zone = "example.com"
 
     /// What the streaming sandbox hands the test for each origin request: the
     /// path, the sender feeding that response's body, and the request body.
-    type OriginStream = (String, tokio::sync::mpsc::Sender<bytes::Bytes>, Incoming);
+    pub(super) type OriginStream = (String, tokio::sync::mpsc::Sender<bytes::Bytes>, Incoming);
 
     /// A sandbox whose responses stream whatever the test pushes: `/events` as
     /// SSE (chunked), `/download` as a large fixed-length file.
-    async fn streaming_sandbox(
+    pub(super) async fn streaming_sandbox(
         state: &AppState,
     ) -> (tunnel_protocol::mux::Session, tokio::sync::mpsc::UnboundedReceiver<OriginStream>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -683,7 +805,7 @@ zone = "example.com"
         format!("{}={session_id}", tunnel_protocol::GATE_COOKIE)
     }
 
-    fn live_streams(state: &AppState) -> usize {
+    pub(super) fn live_streams(state: &AppState) -> usize {
         state.metrics.live_streams() as usize
     }
 
@@ -1110,7 +1232,7 @@ zone = "example.com"
         assert_eq!(live_streams(&state), 0);
     }
 
-    async fn body_text(response: Response<Body>) -> String {
+    pub(super) async fn body_text(response: Response<Body>) -> String {
         String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
     }
 
@@ -1190,10 +1312,9 @@ zone = "example.com"
         assert_eq!(received.load(Ordering::SeqCst), 0);
     }
 
-    /// Every gate page carries the inline padlock icon (and a CSP that lets
-    /// it load); none points the browser at another URL for one.
+    /// Every gate page links the cached padlock icon and permits it in its CSP.
     #[tokio::test]
-    async fn gate_pages_carry_the_inline_padlock_icon() {
+    async fn gate_pages_link_the_cached_padlock_icon() {
         let state = test_state(&[]);
         create_tunnel(&state, AccessMode::Password).await;
         let zone = "previews.example.com";
@@ -1209,13 +1330,16 @@ zone = "example.com"
             let response = request(&state, host, path, method.clone(), &extra).await;
             assert_eq!(response.status(), status, "{method} {host}{path}");
             let csp = response.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
-            assert!(csp.starts_with("default-src 'none'; style-src 'unsafe-inline'; img-src data:"), "{csp}");
+            assert!(csp.starts_with("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"), "{csp}");
             let body = body_text(response).await;
-            assert!(
-                body.contains(r#"<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml;base64,"#)
-            );
-            assert!(body.contains(r#"<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,"#));
             assert_eq!(body.matches("rel=\"icon\"").count(), 2, "{path}");
+            for icon in [pages::icon_svg_path(), pages::icon_png_path()] {
+                assert!(body.contains(&format!("href=\"{icon}\"")), "{path}");
+                assert!(icon.starts_with("/__tunnel/gate-icon-"));
+            }
+            assert!(pages::icon_svg_path().ends_with(".svg"));
+            assert!(pages::icon_png_path().ends_with("-32.png"));
+            assert!(!body.contains("data:image"), "{path}");
             assert!(!body.contains("favicon"), "{path}");
         }
         // Link mode's generic 401 and an unknown link on the zone host too.
@@ -1224,7 +1348,20 @@ zone = "example.com"
         for (host, path) in [(zone, "/__access/3000-abcdefghij/tnacc_unknown"), (PREVIEW, "/")] {
             let response = request(&state, host, path, Method::GET, &[]).await;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{host}{path}");
-            assert!(body_text(response).await.contains("data:image/svg+xml;base64,"), "{host}{path}");
+            assert!(body_text(response).await.contains("/__tunnel/gate-icon-"), "{host}{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_icon_is_served_on_every_host_without_the_gate() {
+        let state = test_state(&[]);
+        create_tunnel(&state, AccessMode::Password).await;
+        for host in [PREVIEW, "previews.example.com", "unknown.example.org"] {
+            let response = request(&state, host, pages::icon_svg_path(), Method::GET, &[]).await;
+            assert_eq!(response.status(), StatusCode::OK, "{host}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+            assert!(!body_text(response).await.is_empty());
         }
     }
 

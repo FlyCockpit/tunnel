@@ -20,7 +20,7 @@ use crate::util::Body;
 /// Idle connections kept per port, and per tunnel connection overall (each
 /// holds a Yamux stream and a loopback socket in the sandbox).
 const MAX_IDLE_PER_PORT: usize = 16;
-const MAX_IDLE_TOTAL: usize = 64;
+const MAX_IDLE_TOTAL: usize = 32;
 /// Shorter than Node's default `keepAliveTimeout` (5 s), so the origin rarely
 /// closes a connection just as it is reused. When it does, the request was not
 /// sent and is retried on a new connection (see `proxy`).

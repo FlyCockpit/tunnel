@@ -194,6 +194,23 @@ pub struct Limits {
     /// Web UI sign-in attempts per IP and per username per minute.
     #[serde(default = "default_login_rate")]
     pub login_rate_per_min: u32,
+    /// Open public connections (`:443` and `:80`), server-wide and per
+    /// client address (IPv6 per /64). Over either, new connections are
+    /// closed at once. `0`: no bound.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_max_connections_per_ip")]
+    pub max_connections_per_ip: usize,
+    /// Memory the server may spend buffering proxied responses for slow
+    /// visitors, server-wide (MiB). Each proxied request or WebSocket in
+    /// progress may buffer up to `admission::PROXY_BYTES_PER_STREAM`; past this budget
+    /// new ones get a 503.
+    #[serde(default = "default_proxy_memory_mib")]
+    pub proxy_memory_mib: usize,
+    /// Proxied requests and WebSockets in progress per visitor address
+    /// (IPv6 per /64), across all previews. `0`: no bound.
+    #[serde(default = "default_max_proxy_requests_per_ip")]
+    pub max_proxy_requests_per_ip: usize,
 }
 
 impl Default for Limits {
@@ -212,6 +229,10 @@ impl Default for Limits {
             member_max_tunnel_ttl_s: default_member_max_ttl(),
             member_monthly_traffic_gb: None,
             login_rate_per_min: default_login_rate(),
+            max_connections: default_max_connections(),
+            max_connections_per_ip: default_max_connections_per_ip(),
+            proxy_memory_mib: default_proxy_memory_mib(),
+            max_proxy_requests_per_ip: default_max_proxy_requests_per_ip(),
         }
     }
 }
@@ -278,6 +299,20 @@ fn default_member_max_ttl() -> u64 {
 }
 fn default_login_rate() -> u32 {
     10
+}
+/// Well under the 65536 open files the systemd unit allows; see the
+/// README's resource limits for what each connection may hold in memory.
+fn default_max_connections() -> usize {
+    8_192
+}
+fn default_max_connections_per_ip() -> usize {
+    256
+}
+fn default_proxy_memory_mib() -> usize {
+    512
+}
+fn default_max_proxy_requests_per_ip() -> usize {
+    256
 }
 
 /// Parse a config, with errors that never carry a value from the file: a

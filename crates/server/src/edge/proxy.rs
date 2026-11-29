@@ -42,8 +42,9 @@ const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// are not limited by it.
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Requests and WebSockets in progress per tunnel connection; more get 503 so
-/// one tunnel (or a hung origin) cannot hold unbounded server and client state.
-const MAX_STREAMS_PER_TUNNEL: usize = 512;
+/// one tunnel (or a hung origin) cannot hold unbounded server and client
+/// state. With the idle pool it stays under `mux::MAX_STREAMS`.
+const MAX_STREAMS_PER_TUNNEL: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WsKind {
@@ -88,8 +89,18 @@ pub async fn forward(
     if ws.is_none() && *req.method() == Method::CONNECT {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "CONNECT is not supported");
     }
+    // Shared by the upload and the response (an origin may answer before it
+    // has read the upload): the slot lasts until both are done.
+    let guard = match StreamGuard::admit(state, &live, peer) {
+        Ok(guard) => Arc::new(guard),
+        Err(page) => return page(),
+    };
     // Must be taken before the request is consumed.
     let visitor_upgrade = ws.map(|_| hyper::upgrade::on(&mut req));
+    // A WebSocket or an upload keeps the visitor's connection active (an
+    // HTTP/2 WebSocket rides on it).
+    let conn_watch = req.extensions().get::<Arc<crate::conn_watch::ConnWatch>>().cloned();
+    let conn_busy = ws.and(conn_watch.as_ref()).map(|w| w.busy());
     let inject_subject = session_subject.filter(|_| {
         tunnel.inject_ice && cfg.webrtc.enabled && *req.method() == Method::GET && is_navigation(req.headers())
     });
@@ -119,7 +130,10 @@ pub async fn forward(
         drop(body);
         empty()
     } else {
-        let counted = Counted { inner: incoming(body), bytes: bytes.clone(), outbound: false, _guard: None }.boxed();
+        let busy = conn_watch.as_ref().map(|w| w.busy());
+        let upload = crate::conn_watch::upload_idle_limit(incoming(body), crate::conn_watch::UPLOAD_IDLE, busy);
+        let counted =
+            Counted { inner: upload, bytes: bytes.clone(), outbound: false, _guard: Some(guard.clone()) }.boxed();
         match &alive {
             Some(alive) => {
                 Revocable { inner: Some(counted), held: None, exchange: exchange.clone(), _alive: alive.clone() }
@@ -135,10 +149,6 @@ pub async fn forward(
     *out.version_mut() = Version::HTTP_11;
     *out.headers_mut() = headers;
 
-    let Some(guard) = StreamGuard::admit(state, &live) else {
-        tracing::warn!(tunnel = %tunnel.id, "too many streams in progress");
-        return pages::busy();
-    };
     // Ordinary requests reuse an idle origin connection when one is ready.
     let pooled = if ws.is_none() { live.pool.checkout(port) } else { None };
     let reused = pooled.is_some();
@@ -213,6 +223,7 @@ pub async fn forward(
             tokio::spawn(async move {
                 let _guard = guard;
                 let _alive = alive;
+                let _conn_busy = conn_busy;
                 let splice = async {
                     let (visitor, origin) = match tokio::try_join!(visitor_upgrade, origin_upgrade) {
                         Ok(pair) => pair,
@@ -565,25 +576,44 @@ async fn open_stream(live: &LiveTunnel, port: u16) -> Opened {
     }
 }
 
-/// One visitor request or WebSocket in progress, counted globally (metrics)
-/// and against the tunnel's [`MAX_STREAMS_PER_TUNNEL`].
-struct StreamGuard(Arc<AppState>, Arc<LiveTunnel>);
+/// One visitor request or WebSocket in progress, counted against the
+/// server's buffer budget and the visitor address's share of it
+/// (`AppState::proxy_streams`), against the tunnel's
+/// [`MAX_STREAMS_PER_TUNNEL`], and in the metrics.
+struct StreamGuard {
+    state: Arc<AppState>,
+    live: Arc<LiveTunnel>,
+    _budget: crate::admission::Permit,
+}
 
 impl StreamGuard {
-    fn admit(state: &Arc<AppState>, live: &Arc<LiveTunnel>) -> Option<Self> {
+    /// `Err`: the page to answer with.
+    fn admit(state: &Arc<AppState>, live: &Arc<LiveTunnel>, peer: SocketAddr) -> Result<Self, fn() -> Response<Body>> {
+        let permit = match state.admit_proxy_stream(peer.ip()) {
+            Ok(permit) => permit,
+            Err(refused) => {
+                tracing::debug!(%peer, ?refused, "proxied requests over budget");
+                state.metrics.proxy_refused();
+                return Err(match refused {
+                    crate::admission::Refused::Global => pages::server_busy,
+                    crate::admission::Refused::PerIp => pages::busy,
+                });
+            }
+        };
         if live.streams.fetch_add(1, Ordering::AcqRel) >= MAX_STREAMS_PER_TUNNEL {
             live.streams.fetch_sub(1, Ordering::AcqRel);
-            return None;
+            tracing::warn!(tunnel = %live.tunnel_id, "too many streams in progress");
+            return Err(pages::busy);
         }
         state.metrics.stream_opened();
-        Some(Self(state.clone(), live.clone()))
+        Ok(Self { state: state.clone(), live: live.clone(), _budget: permit })
     }
 }
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.0.metrics.stream_closed();
-        self.1.streams.fetch_sub(1, Ordering::AcqRel);
+        self.state.metrics.stream_closed();
+        self.live.streams.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -610,7 +640,7 @@ struct Relaying {
     /// Released with the slot when hyper drops [`Relayed`], also after a loss:
     /// hyper may still hold a frame for a visitor that grants no window, and
     /// such lingering streams stay bounded by [`MAX_STREAMS_PER_TUNNEL`].
-    _guard: Option<StreamGuard>,
+    _guard: Option<Arc<StreamGuard>>,
 }
 
 impl Exchange {
@@ -860,7 +890,7 @@ struct Counted {
     bytes: Arc<TunnelBytes>,
     /// Origin → visitor when true.
     outbound: bool,
-    _guard: Option<StreamGuard>,
+    _guard: Option<Arc<StreamGuard>>,
 }
 
 impl HttpBody for Counted {

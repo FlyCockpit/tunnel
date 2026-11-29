@@ -81,8 +81,24 @@ where
     if let Err(e) = check_request(req.method(), req.headers(), &ui_host) {
         return error_response(e);
     }
+    // Every page load asks for its session (a lookup by cookie): bounded per
+    // address before anything else happens.
+    if req.uri().path() == "/ui/api/session"
+        && let Some(PeerAddr(peer)) = req.extensions().get::<PeerAddr>()
+        && !state.ui.session_lookup.check(peer.ip())
+    {
+        return error_response(ApiError::new(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many requests from this address; wait a minute and reload",
+        ));
+    }
+    let (req, _in_flight) = match api::body::read(&state, req).await {
+        Ok(read) => read,
+        Err(e) => return error_response(e),
+    };
     let router: Router = ROUTER.clone().with_state(state);
-    let resp = match router.oneshot(req.map(axum::body::Body::new)).await {
+    let resp = match router.oneshot(req).await {
         Ok(resp) => resp,
         Err(never) => match never {},
     };

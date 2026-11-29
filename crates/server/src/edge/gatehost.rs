@@ -184,8 +184,8 @@ async fn login(state: &Arc<AppState>, peer: SocketAddr, req: Request<Incoming>) 
         }
         Method::POST => {
             let cookies = gate::split_cookies(req.headers());
-            let form = match gate::read_login_form(req.into_body()).await {
-                Ok(f) => f,
+            let (form, _in_flight) = match gate::read_login_form(state, peer.ip(), req.into_body()).await {
+                Ok(read) => read,
                 Err((status, msg)) => return pages::bad_form(status, msg),
             };
             let Some((port, id)) = headers::parse_label(&form.to) else {

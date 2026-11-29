@@ -6,6 +6,7 @@
 //! attacker's machine), sees the machine's name and address, and approves.
 //! The new client belongs to the approving user.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::Json;
@@ -102,6 +103,20 @@ fn ui_host(state: &AppState) -> ApiResult<&str> {
     })
 }
 
+/// Per-address limits on the two unauthenticated device-login calls,
+/// checked before their bodies are read (see `api::route_bounded`). Polling
+/// too fast is RFC 8628 `slow_down`, which the CLI answers by waiting longer.
+pub fn limit_before_body(state: &AppState, method: &http::Method, path: &str, ip: Option<IpAddr>) -> ApiResult<()> {
+    let Some(ip) = ip.filter(|_| method == http::Method::POST) else { return Ok(()) };
+    match path {
+        "/v1/device/code" if !state.ui.device_code_limiter.check(ip) => {
+            Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many login requests; wait a minute"))
+        }
+        "/v1/device/token" if !state.ui.device_token_limiter.check(ip) => Err(oauth_error("slow_down")),
+        _ => Ok(()),
+    }
+}
+
 /// RFC 8628 error codes, in the API's error shape (`error.code`), status 400.
 fn oauth_error(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code, code)
@@ -122,15 +137,6 @@ pub async fn device_code(
 ) -> ApiResult<Json<DeviceCodeResponse>> {
     let ui = ui_host(&state)?.to_string();
     let ip = peer.map(|axum::Extension(PeerAddr(a))| a.ip());
-    if let Some(ip) = ip
-        && !state.ui.device_code_limiter.check(ip)
-    {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many login requests; wait a minute",
-        ));
-    }
     validate_new_name(&req.client_name).map_err(ApiError::validation)?;
     for _ in 0..8 {
         let device_code = tokens::random_token(DEVICE_CODE_PREFIX);

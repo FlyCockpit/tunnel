@@ -2,32 +2,80 @@
 
 use std::sync::LazyLock;
 
-use base64::Engine as _;
 use http::header::{self, HeaderName};
-use http::{Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
+use sha2::{Digest, Sha256};
 
 use crate::util::{Body, full};
 
-/// The Tunnel logo with a padlock badge (`assets/gate-icon.svg`, with a 32px
-/// PNG for browsers without SVG icons; `assets/make-gate-icon.py` makes
-/// both). Inline, so these pages never make the browser ask a preview origin
-/// (or anything else) for `/favicon.ico`.
+/// The Tunnel logo with a padlock badge and a 32px PNG fallback.
 const ICON_SVG: &[u8] = include_bytes!("../../assets/gate-icon.svg");
 const ICON_PNG: &[u8] = include_bytes!("../../assets/gate-icon-32.png");
+
+/// Prefix reserved for content-addressed gate icons.
+pub const ICON_PREFIX: &str = "/__tunnel/gate-icon";
+static ICON_SVG_PATH: LazyLock<String> = LazyLock::new(|| icon_path(ICON_SVG, ".svg"));
+static ICON_PNG_PATH: LazyLock<String> = LazyLock::new(|| icon_path(ICON_PNG, "-32.png"));
+
+fn icon_path(bytes: &[u8], suffix: &str) -> String {
+    let hash = hex::encode(Sha256::digest(bytes));
+    format!("{ICON_PREFIX}-{}{suffix}", &hash[..8])
+}
+
+/// Path of the cached SVG icon.
+pub fn icon_svg_path() -> &'static str {
+    ICON_SVG_PATH.as_str()
+}
+
+/// Path of the cached PNG icon.
+pub fn icon_png_path() -> &'static str {
+    ICON_PNG_PATH.as_str()
+}
 
 /// `<link rel="icon">` tags for [`ICON_PNG`] and [`ICON_SVG`] (the SVG last,
 /// so browsers that support it prefer it).
 static ICON_LINKS: LazyLock<String> = LazyLock::new(|| {
-    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     format!(
-        r#"<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,{}"><link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml;base64,{}">"#,
-        b64(ICON_PNG),
-        b64(ICON_SVG)
+        r#"<link rel="icon" type="image/png" sizes="32x32" href="{}"><link rel="icon" type="image/svg+xml" sizes="any" href="{}">"#,
+        icon_png_path(),
+        icon_svg_path()
     )
 });
 
-/// What every page here allows: its inline style and the inline icon.
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+/// What every page here allows: its inline style and same-origin icon.
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'";
+
+/// Serve a content-addressed icon on any host.
+pub fn icon<B>(req: &Request<B>) -> Option<Response<Body>> {
+    let (bytes, content_type) = match req.uri().path() {
+        path if path == icon_svg_path() => (ICON_SVG, "image/svg+xml"),
+        path if path == icon_png_path() => (ICON_PNG, "image/png"),
+        _ => return None,
+    };
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return Some(
+            Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header(header::ALLOW, "GET, HEAD")
+                .body(crate::util::empty())
+                .expect("valid response"),
+        );
+    }
+    // HEAD: the GET's headers and length, no body (HTTP/2 would send one).
+    let head = req.method() == Method::HEAD;
+    Some(
+        Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            // Opened directly, the SVG is a document: it may show its embedded logo, nothing else.
+            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src data:; style-src 'unsafe-inline'")
+            .header(HeaderName::from_static("cross-origin-resource-policy"), "same-site")
+            .body(if head { crate::util::empty() } else { full(bytes) })
+            .expect("valid response"),
+    )
+}
 
 /// The web UI's viewport scale (crates/web/style/app.css, template rule
 /// V1): the browser default up to a 1920px long side, then up to 150% at
@@ -285,6 +333,7 @@ pub fn rate_limited() -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     /// The icon is the web UI's logo with a badge: regenerate it
     /// (`assets/make-gate-icon.py`) when the logo changes.
@@ -297,15 +346,51 @@ mod tests {
         assert!(ICON_PNG.starts_with(b"\x89PNG"));
     }
 
-    #[test]
-    fn every_page_has_the_icon_and_its_policy() {
+    #[tokio::test]
+    async fn every_page_has_the_icon_and_its_policy() {
         for response in
             [not_found(), unauthorized(), rate_limited(), offline(), bad_form(StatusCode::PAYLOAD_TOO_LARGE, "<x>")]
         {
             assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], CSP);
+            let body = html(response).await;
+            assert!(body.contains(icon_svg_path()) && body.contains(icon_png_path()));
+            assert!(!body.contains("data:image"));
         }
-        assert!(ICON_LINKS.contains("data:image/svg+xml;base64,"));
-        assert!(ICON_LINKS.contains("data:image/png;base64,"));
+        assert!(html(not_found()).await.len() < 3000);
+    }
+
+    #[tokio::test]
+    async fn icons_are_cached_and_only_serve_known_paths() {
+        use http_body_util::BodyExt as _;
+        for (path, bytes, content_type) in
+            [(icon_svg_path(), ICON_SVG, "image/svg+xml"), (icon_png_path(), ICON_PNG, "image/png")]
+        {
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder().method(method.clone()).uri(path).body(()).unwrap();
+                let response = icon(&req).unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+                assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(response.headers()["cross-origin-resource-policy"], "same-site");
+                assert!(
+                    response.headers()[header::CONTENT_SECURITY_POLICY]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("default-src 'none'")
+                );
+                assert_eq!(response.headers()[header::CONTENT_LENGTH], bytes.len().to_string());
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.as_ref(), if method == Method::HEAD { &[][..] } else { bytes });
+            }
+            let req = Request::builder().method(Method::POST).uri(path).body(()).unwrap();
+            let response = icon(&req).unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
+        }
+        for path in ["/__tunnel/gate-icon-00000000.svg", "/__tunnel/gate-icon.svg"] {
+            assert!(icon(&Request::builder().uri(path).body(()).unwrap()).is_none());
+        }
     }
 
     async fn html(response: Response<Body>) -> String {

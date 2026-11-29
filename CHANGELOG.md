@@ -8,6 +8,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- Resource limits on the public listeners: connection caps server-wide and
+  per address (`limits.max_connections`, `max_connections_per_ip`), idle and
+  slow-reader and stalled-upload timeouts (60 s) for HTTP/1.1 and HTTP/2, HTTP/2 keep-alive
+  pings, a 256 KiB / 10-second limit and an in-flight budget for API and web UI request bodies, a
+  server-wide budget for proxy buffers (`limits.proxy_memory_mib`) with a
+  per-address share (`limits.max_proxy_requests_per_ip`), and per-address
+  rate limits on `/v1/device/token` and `/ui/api/session` checked before any
+  body is read. The tunnel's Yamux window drops from 150 MiB to 56 MiB per
+  connection (192 streams, 128 requests in progress per tunnel, down from
+  512) while a single large download gets up to 8 MiB of window (about 17×
+  faster at a 100 ms round trip). Older clients still connect; their uploads
+  keep the old fixed window. Rate limiters drop their oldest entries instead
+  of refusing new keys when full. Status pages link a cached icon instead of
+  embedding 13 KB of images, and only a single DNS label in front of the
+  preview zone counts as a preview host.
 - Device approval and headless enrollment ask for a fresh password after ten
   minutes for accounts without two-factor sign-in. Session responses include remaining recovery
   codes, and code sign-ins identify when a recovery code was used.
