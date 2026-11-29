@@ -87,7 +87,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   cookie-authenticated `/ui/api/*`. Every machine client belongs to an account.
   The sign-in page explains how to claim an owner account that has no
   password yet.
-- The web UI (`crates/web`, Leptos rendered in the browser, about 270 kB
+- The web UI (`crates/web`, Leptos rendered in the browser, about 390 kB
   gzip) embedded in release servers (`--features ui`).
 - Machine login approved in the browser (`tunnel login https://<ui_host>`,
   RFC 8628 device flow), or with a login code for machines without a browser.

@@ -26,12 +26,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Check version and extract release notes
         id: version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "Release tag must point to a commit on main" >&2
+              exit 1
+            fi
+          fi
           python3 - <<'PY'
           import os
           import re
@@ -42,11 +49,13 @@ jobs:
           if os.environ['EVENT_NAME'] == 'push' and os.environ['RELEASE_TAG'] != f'v{version}':
               raise SystemExit('Release tag must equal v + workspace version')
           changelog = Path('CHANGELOG.md').read_text()
-          section = re.search(r'^## ' + re.escape(version) + r' - [^\n]+\n(.*?)(?=^## |\Z)', changelog, re.M | re.S)
-          if not section or not section.group(1).strip():
+          section = re.search(r'^## ' + re.escape(version) + r' - ([^\n]+)\n(.*?)(?=^## |\Z)', changelog, re.M | re.S)
+          if not section or not section.group(2).strip():
               raise SystemExit('Missing changelog entry for workspace version')
+          if os.environ['EVENT_NAME'] == 'push' and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', section.group(1).strip()):
+              raise SystemExit('Set the release date (YYYY-MM-DD) in CHANGELOG.md before tagging')
           Path('dist').mkdir()
-          Path('dist/release-notes.md').write_text(section.group(1).strip() + '\n')
+          Path('dist/release-notes.md').write_text(section.group(2).strip() + '\n')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'version={version}\n')
           PY
@@ -205,13 +214,82 @@ jobs:
             dist/tunnel-server-*
             dist/tunnel.rb
             dist/sha256.sum
+      - name: Upload Homebrew formula
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula
+          path: dist/tunnel.rb
+          if-no-files-found: error
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag \
-            --title "Tunnel $RELEASE_TAG" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
-            dist/*
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Tunnel $RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release upload "$RELEASE_TAG" --clobber dist/*
+            gh release edit "$RELEASE_TAG" --draft=false
+          else
+            gh release create "$RELEASE_TAG" --verify-tag \
+              --title "Tunnel $RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              dist/*
+          fi
+
+  publish-homebrew-formula:
+    name: Publish Homebrew formula
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - name: Validate tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::Set HOMEBREW_TAP_TOKEN to a token with contents:write access to FlyCockpit/homebrew-tap."
+            exit 1
+          fi
+      - name: Download generated formula
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-formula
+          path: artifacts
+      - name: Verify generated formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s artifacts/tunnel.rb
+          ruby -c artifacts/tunnel.rb
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FlyCockpit/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          fetch-depth: 0
+      - name: Commit formula to tap
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p homebrew-tap/Formula
+          cp artifacts/tunnel.rb homebrew-tap/Formula/tunnel.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tunnel.rb
+          if git diff --cached --quiet -- Formula/tunnel.rb; then
+            echo "Formula/tunnel.rb already matches $RELEASE_TAG."
+            exit 0
+          fi
+          git commit -m "tunnel $RELEASE_TAG"
+          git push origin HEAD:main

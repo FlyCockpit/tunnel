@@ -7,7 +7,6 @@ publish.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Wire protocol and Yamux-over-WebSocket transport shared by the Tunnel server and client."
 
 [dependencies]

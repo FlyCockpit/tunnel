@@ -12,7 +12,6 @@ publish = false
 license = "MIT"
 authors = ["FlyCockpit LLC"]
 repository = "https://github.com/FlyCockpit/tunnel"
-homepage = "https://github.com/FlyCockpit/tunnel"
 
 [workspace.dependencies]
 anyhow = "1"
