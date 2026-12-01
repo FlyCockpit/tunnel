@@ -19,8 +19,7 @@ Never include live tokens, passwords, access links or DNS provider credentials.
 | 1.0.x | Latest patch release only |
 | Earlier versions | Unsupported |
 
-The first 1.0.0 release is pending. Until it is published, reports against `main`
-are welcome. Upgrade to the latest supported patch release when fixes ship.
+Upgrade to the latest supported patch release when fixes ship.
 
 ## Scope
 

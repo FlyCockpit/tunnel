@@ -13,8 +13,6 @@
   <a href="https://github.com/FlyCockpit"><img src="https://shieldcn.dev/badge/part%20of-FlyCockpit-0ea5e9.svg" alt="Part of FlyCockpit"></a>
 </p>
 
-> **Status: pre-release.** The first release, 1.0.0, is pending. The installers work once that release is published (see [Installation](#installation)).
-
 A sandbox or development machine with no public IP and only outbound 443 runs `tunnel`, which keeps one WSS connection to a VPS running `tunnel-server`. Visitors open `https://{port}-{id}.previews.example.com`, pass a cookie gate minted from a click-time access link, and reach the local port over HTTP/1.1, HTTP/2, WebSockets, SSE, and WebRTC (built-in STUN/TURN relay). It is for people who build apps in sandboxes or on laptops and need to share a running preview.
 
 ## Features
@@ -106,12 +104,12 @@ Both installers refuse to install anything that does not match `sha256.sum`
 installer is `install.sh` in the release; the client's is served by every
 server with the web UI at `https://<ui_host>/install.sh` (it installs that
 server's version into `~/.local/bin`, then runs `tunnel login https://<ui_host>`).
-Homebrew users can install the client from the release's formula once it is
-in a tap (`brew install flycockpit/tap/tunnel`).
+Homebrew users can install the client from the tap
+(`brew install FlyCockpit/tap/tunnel`).
 
 ### Server setup
 
-On the server (Debian 12+, Ubuntu 22.04+, Fedora 40+, RHEL/Alma/Rocky 9+), once a release and its installer are published:
+On the server (Debian 12+, Ubuntu 22.04+, Fedora 40+, RHEL/Alma/Rocky 9+):
 
 On a minimal Debian/Ubuntu VPS, install the prerequisites first. ACME uses the
 system CA store, so `ca-certificates` is required even with a static binary:

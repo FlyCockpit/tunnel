@@ -1,7 +1,7 @@
 # Contributing to Tunnel
 
-Thanks for your interest in improving Tunnel. The first public release,
-1.0.0, is pending; please open an issue to discuss larger changes before starting.
+Thanks for your interest in improving Tunnel. Please open an issue to discuss
+larger changes before starting.
 
 Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
