@@ -228,7 +228,7 @@ fn main() {
             if is_daemon {
                 tracing::error!("{e:#}");
             } else {
-                eprintln!("tunnel: {}", paths::terminal_text(&format!("{e:#}")));
+                eprintln!("tunnel: {}", paths::terminal_lines(&format!("{e:#}")));
             }
             1
         }

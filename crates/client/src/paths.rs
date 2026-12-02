@@ -134,6 +134,11 @@ pub fn terminal_text(value: &str) -> String {
     escaped
 }
 
+/// [`terminal_text`], keeping line breaks: for messages that list shares, one per line.
+pub fn terminal_lines(value: &str) -> String {
+    value.split('\n').map(terminal_text).collect::<Vec<_>>().join("\n")
+}
+
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
@@ -370,6 +375,12 @@ mod tests {
     fn terminal_text_escapes_controls_and_preserves_printable_unicode() {
         assert_eq!(terminal_text("hello café 🦀"), "hello café 🦀");
         assert_eq!(terminal_text("\x1b[31m\r\n\t\0\x7f\u{85}"), r"\u{1b}[31m\u{d}\u{a}\u{9}\u{0}\u{7f}\u{85}");
+    }
+
+    #[test]
+    fn terminal_lines_keeps_only_line_breaks() {
+        assert_eq!(terminal_lines("several:\nab  x\ncd"), "several:\nab  x\ncd");
+        assert_eq!(terminal_lines("a\r\n\x1b[31mb"), "a\\u{d}\n\\u{1b}[31mb");
     }
 
     #[test]

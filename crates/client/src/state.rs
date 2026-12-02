@@ -93,7 +93,7 @@ pub fn normalize_server(raw: &str) -> anyhow::Result<String> {
     } else if s.starts_with("wss://") || s.starts_with("ws://") {
         s.to_string()
     } else if s.contains("://") {
-        bail!("unsupported tunnel server URL scheme: {s}");
+        bail!("unsupported tunnel server URL scheme: {}", crate::paths::terminal_text(s));
     } else {
         format!("wss://{s}")
     };
@@ -117,6 +117,12 @@ pub fn resolve_server(env: Option<&str>, persisted: Option<&str>) -> anyhow::Res
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn a_server_url_error_stays_on_one_line() {
+        let error = normalize_server("ftp://bad\nstopped").unwrap_err().to_string();
+        assert_eq!(error, r"unsupported tunnel server URL scheme: ftp://bad\u{a}stopped");
+    }
 
     #[test]
     fn terminal_flags_are_required_in_persisted_state() {

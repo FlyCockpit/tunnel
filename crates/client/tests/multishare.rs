@@ -58,6 +58,10 @@ async fn independent_shares_links_targets_and_signal_cleanup() {
         assert_eq!(output.status.code(), Some(1));
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(err.contains(id(&a)) && err.contains(id(&b)) && err.contains("alpha") && err.contains("beta"));
+        for (share, name) in [(&a, "alpha"), (&b, "beta")] {
+            let line = format!("{}  {name}  ports", id(share));
+            assert!(err.lines().any(|l| l.starts_with(&line)), "one share per line: {err}");
+        }
     }
     // Root stop does not affect either share.
     assert!(machine.run(&["stop"]).await.status.success());
