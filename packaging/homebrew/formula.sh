@@ -51,6 +51,7 @@ class Tunnel < Formula
   end
 
   service do
+    name macos: "homebrew.mxcl.tunnel", linux: "homebrew.tunnel" # what the client looks for
     run [opt_bin/"tunnel", "service", "run"]
     keep_alive successful_exit: false
     environment_variables TUNNEL_SERVICE_FATAL_OK: "1"

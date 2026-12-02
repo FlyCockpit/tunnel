@@ -363,7 +363,7 @@ mod tests {
         assert!(children.idle().await);
         children.0.insert("abcdefghij".into(), Managed::external(root.clone()));
         assert!(children.idle().await, "external daemons are not stopped for upgrades");
-        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
         child.wait().unwrap();
         children.0.get_mut("abcdefghij").unwrap().child = Some(child);
         for (features, active_streams, idle) in
@@ -393,7 +393,7 @@ mod tests {
         crate::paths::ensure_private_dir(&root.dir).unwrap();
         let registry = Registry::for_service(&root).unwrap();
         let reservation = crate::registry::Reservation::try_acquire(&registry, "abcdefghij").unwrap();
-        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
         assert!(child.wait().unwrap().success());
         // The child exited before acquiring daemon.lock and the runtime root
         // disappeared. No lock-file error may retain its reservation forever.
