@@ -23,11 +23,11 @@ tunnel status                                            # human-readable
 tunnel status --json                                     # for scripts and automation
 tunnel ice --format json|env|file [--fresh]              # current ICE config
 tunnel ice --exec -- npm run dev                         # run a command with TURN_*/ICE_* set
-tunnel stop                                              # stop the daemon and forget its ports
+tunnel stop                                              # stop the daemon and forget its ports (shares keep running)
 ```
 
-The first command starts one background daemon; later commands talk to it over
-a Unix socket. If the daemon dies (crash, OOM kill), the next command restarts
+The first `expose` starts one background daemon; later commands talk to it over
+a Unix socket. (Shares, below, each have their own daemon.) If the daemon dies (crash, OOM kill), the next command restarts
 it from the persisted state with the same token and ports.
 
 `expose` with a `TUNNEL_TOKEN` different from the daemon's switches the
@@ -50,6 +50,14 @@ daemon to the new tunnel (ports from the old tunnel are dropped).
 expired, or token rejected), `replaced` (another client connected with the same
 token), `stopped` (no daemon and no tunnel).
 
+`status` also lists every share of the machine, in `"shares"` in JSON: `id`,
+`name`, `kind` (`background`, `foreground` for `--until-exit`, or `for`),
+`state`, `connected`, `mode` (plus `username` and each port's `login_url` in
+password mode), `expires_at`, `never_expires`, `ports`, `target` and
+`last_error`. The top-level fields describe the `expose` daemon if it runs or
+has saved state, else the share if there is exactly one, else say `stopped`.
+`status` restarts a background share's daemon that died, never a foreground one.
+
 ## Logged-in machines
 
 Outside a sandbox, a machine can create its own tunnels instead of receiving a
@@ -58,26 +66,47 @@ tunnel token:
 ```sh
 tunnel login https://tunnel.example.com                  # approve this machine in the browser (--name, --no-browser)
 tunnel login                                             # or paste the code from `tunnel-server client add <name>`
-tunnel share 3000 [5173 …]                               # link-only; prints a one-time link per port
+tunnel share 3000 [5173 …]                               # a new link-only share; prints its id and a one-time link per port
 tunnel share 3000 --public                               # anyone with the URL (if the server allows it)
 TUNNEL_SHARE_PASSWORD=… tunnel share 3000 --password [--username bob]
-tunnel share 3000 --link                                 # back to links only
 tunnel share 3000 --for=30m                              # foreground: unshares after 30 min or on Ctrl-C (bare --for: 1h)
-tunnel link [--port 3000] [--reusable] [--ttl 1h] [--label bob]
-tunnel links                                             # the shared tunnel's links (ids, use, expiry; no URLs)
-tunnel unlink <ID>                                       # revoke one link and the visits it allowed
-tunnel unshare [PORT …]                                  # delete the shared tunnel (or stop sharing just those ports)
-tunnel stop                                              # stops the daemon; also deletes the shared tunnel
+tunnel share 3000 --until-exit                           # foreground: unshares on Ctrl-C, SIGTERM or SIGHUP
+tunnel share 5173 --to <ID|NAME>                         # add a port to a share
+tunnel share 3000 --to <ID|NAME> --link [--name "API"]   # change its access or name
+tunnel link [ID|NAME] [--port 3000] [--reusable] [--ttl 30m] [--label bob]
+tunnel links [ID|NAME]                                   # a share's links (ids, use, expiry; no URLs)
+tunnel unlink <LINK ID> [--share ID|NAME]                # revoke one link and the visits it allowed
+tunnel unshare [ID|NAME] [PORT …]                        # delete a share (or stop sharing just those ports)
+tunnel unshare --all                                     # delete every share
+tunnel ice --share <ID|NAME>                             # a share's ICE config (default: the expose daemon, else the only share)
 tunnel logout
 ```
+
+**Plain `share` always makes a new share** with its own tunnel, daemon, ports,
+access, name and expiry; it never changes another one. It runs in the
+background and outlives the command and the shell it ran in. Record the id it
+prints and use it as the target of later commands.
+
+A target is a share's id, or a name (`--name`) that exactly one share has; an
+id always wins. Without one, a command acts only when exactly one live share
+exists, and says which; with several it refuses and lists them. In `unshare`
+an all-digit argument that is no share's id is a port, and a port alone acts on
+the only share that has it. A share that expired or was deleted on the server
+stays in `status` until a later `share` clears it. `unshare --all` goes on past
+failures, keeps what it could not delete for another try, and then exits 1.
 
 `share`, `link` and `links` take `--json` for scripts and agents. `share --json`
 and `link --json` print one line (errors and notes go to stderr):
 
 ```json
-{"tunnel":"ab12cd3efg","mode":"link","expires_at":1795400000,
+{"tunnel":"ab12cd3efg","open_url":"https://tunnel.example.com/tunnels#ab12cd3efg",
+ "mode":"link","expires_at":1795400000,
  "links":[{"port":3000,"url":"https://…","connected":true,"id":"lk…","expires_at":1795370000,"single_use":true}]}
 ```
+
+`open_url` ("Open it signed in" in text) is the web UI's tunnel list, where the
+owner opens the preview signed in, without a link; it is left out when the
+server has no web UI. Access links are for other people.
 
 `"traffic_limited": true` is added when the account has reached its monthly
 traffic cap (visitors then see "Traffic limit reached"; `share` also warns on
@@ -86,10 +115,10 @@ in `public` and `password` mode each entry has the preview URL instead of a
 link (no `id`), and `password` adds `"username"`. With `share --for --json`
 that line is the only output on stdout; the process then waits and exits
 after unsharing (exit 0, or 3/4 if the tunnel was revoked or replaced
-meanwhile). `--for` always makes a new tunnel whose lifetime is the `--for`
-duration, so it also ends if the process is killed. `unshare` with nothing
-shared prints `nothing shared` and exits 0; it leaves a daemon alone that
-serves another tunnel (one from `expose`).
+meanwhile). `--until-exit` does the same without a duration. Both always make
+their own share, whatever else runs. The tunnel's lifetime is the `--for`
+duration, or `--ttl` (8 h) for `--until-exit`, so it also ends if the process is
+killed. `unshare` with nothing shared prints `nothing shared` and exits 0.
 
 Browser login prints a code and the approval page (`https://<ui host>/device`);
 sign in there, type the code, check the machine name and address, and approve.
@@ -98,9 +127,8 @@ then belongs to the approving account.
 
 The login (server and client token) is saved in
 `$XDG_CONFIG_HOME/tunnel/login.json` (default
-`~/.config/tunnel/login.json`, 0600). `share` reuses the tunnel
-it made while the daemon still serves it, so one link covers every shared
-port. Access links work in link, password and public modes, and sign-in takes
+`~/.config/tunnel/login.json`, 0600). One link covers every port of its
+share. Access links work in link, password and public modes, and sign-in takes
 place on the zone host, separate from preview content. A gate session covers
 every port of its tunnel. Each client token may own at most
 `limits.max_tunnels_per_client` live tunnels (default 20). Creating another
@@ -122,9 +150,9 @@ lives until `tunnel unshare`, for accounts whose lifetime is Unlimited).
 Refusals name the limit and who can raise it, e.g. `creating tunnel: HTTP 429:
 this account's live-tunnel limit (10, across all its machines) is reached; …
 ask an admin to raise the limit`.
-Reusing a share keeps its existing expiry and preserves its access mode unless
-an access flag is given. Password mode defaults to username `preview`. `share` prints links
-valid for up to 10 minutes; `link` uses the same default (`--ttl` overrides it), and
+`share --to` keeps the share's expiry, and its access mode unless an access flag
+is given. Password mode defaults to username `preview`. `share` prints links
+that work once, for up to 1 hour; `link` uses the same default (`--ttl` overrides it), and
 selects the first shared port unless `--port` is given. Link lifetimes are capped
 at the tunnel's remaining lifetime with a small margin.
 
@@ -135,24 +163,33 @@ at the tunnel's remaining lifetime with a small margin.
 | `TUNNEL_TOKEN` | Tunnel token (`tntun_…`). Pass by environment, never argv. The client refuses values without the `tntun_` prefix. |
 | `TUNNEL_SERVER` | Tunnel server, e.g. `wss://tunnel.example.com` (`https://` and bare hosts are accepted). `expose` falls back to the logged-in server, then the daemon's saved server (when reusing its tunnel), then `TUNNEL_DEFAULT_SERVER` baked in at build time. |
 | `TUNNEL_TARGET_HOST` | IPv4 or IPv6 literal the daemon dials for exposed ports instead of loopback (e.g. a VM's address when the client runs on its host). Hostnames are refused. Saved with the tunnel; `--target` on `expose`/`share` sets it too. Only exposed ports are ever dialled. |
-| `TUNNEL_STATE_DIR` | State directory, used as is (absolute path); same as the global `--state-dir`. One daemon and one tunnel per directory. |
-| `TUNNEL_ICE_FILE` | ICE file the daemon keeps fresh. Default `/run/tunnel/ice.json` if writable, else `<state dir>/ice.json`. |
+| `TUNNEL_STATE_DIR` | State directory, used as is (absolute path); same as the global `--state-dir`. One `expose` daemon per directory, and the shares made with it under `shares/`. |
+| `TUNNEL_ICE_FILE` | ICE file the daemon keeps fresh. Default `/run/tunnel/ice.json` if writable, else `<state dir>/ice.json`. Shares ignore it and keep theirs in their own folder. |
 | `TUNNEL_ICE_PORT` | Port of `http://127.0.0.1:<port>/ice` (default `47801`). Requests need `Authorization: Bearer $TUNNEL_ICE_TOKEN`. |
 | `TUNNEL_SHARE_PASSWORD` | Password for `share --password`; otherwise prompted without echo. |
 | `RUST_LOG` | Log filter (daemon default `info`, commands `warn`). |
 
 State lives in `--state-dir` / `$TUNNEL_STATE_DIR` if given, else
 `$XDG_RUNTIME_DIR/tunnel/` (else `/tmp/tunnel-<uid>/`), mode 0700: `daemon.sock`, `state.json` (0600,
-holds the token), `daemon.log`, `daemon.lock`, `share.json`, `ice-token`, and
+holds the token), `daemon.log`, `daemon.lock`, `ice-token`, and
 `ice.json` (unless `TUNNEL_ICE_FILE` or the writable `/run/tunnel/` default
 places the ICE file elsewhere).
+
+Each share has its own folder, `<state dir>/shares/<tunnel id>/`, with the same
+files plus its record `share.json` (0600: the tunnel's token and ports, never a
+visitor password). The share's socket path must fit the system's limit (107
+bytes; 103 on macOS): `share` refuses a state directory given explicitly that
+is too long, and keeps shares of a too long `$XDG_RUNTIME_DIR` under
+`/tmp/tunnel-<uid>/shares`. A share made by 1.0 (`share.json` beside `state.json`)
+is listed and managed in place; until it is unshared, `stop` and an `expose` with
+another token refuse.
 
 `ice --format env` prints `export K='v'` lines for `TURN_URLS`
 (comma-separated `turn:`/`turns:` URLs), `TURN_USERNAME`, `TURN_CREDENTIAL`,
 `ICE_SERVERS_JSON` (JSON array), `ICE_EXPIRES_AT` (unix seconds),
 and `TUNNEL_ICE_FILE`. It also prints `TUNNEL_ICE_URL` and `TUNNEL_ICE_TOKEN`
 only when the daemon bound its local `/ice` endpoint. The default
-`127.0.0.1:47801` port is shared by all users; `TUNNEL_ICE_PORT` overrides it.
+`127.0.0.1:47801` port is shared by all users and daemons (the first one has it); `TUNNEL_ICE_PORT` overrides it.
 If the port is taken, use `TUNNEL_ICE_FILE`. The bearer token lives in
 `<state dir>/ice-token` and survives daemon restarts.
 

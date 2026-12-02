@@ -21,12 +21,14 @@ pub const ENV_ICE_PORT: &str = "TUNNEL_ICE_PORT";
 pub const DEFAULT_ICE_PORT: u16 = 47801;
 const RUN_ICE_DIR: &str = "/run/tunnel";
 
+#[derive(Clone)]
 pub struct Paths {
     pub dir: PathBuf,
     pub socket: PathBuf,
     pub state_file: PathBuf,
     pub log_file: PathBuf,
     pub lock_file: PathBuf,
+    share: bool,
 }
 
 static STATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -57,14 +59,58 @@ impl Paths {
     pub fn resolve() -> anyhow::Result<Self> {
         let dir = state_dir(explicit_state_dir()?, std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
         ensure_private_dir(&dir)?;
-        Ok(Self {
+        Ok(Self::at(dir))
+    }
+
+    pub fn at(dir: PathBuf) -> Self {
+        Self {
             socket: dir.join("daemon.sock"),
             state_file: dir.join("state.json"),
             log_file: dir.join("daemon.log"),
             lock_file: dir.join("daemon.lock"),
+            share: false,
             dir,
-        })
+        }
     }
+
+    pub fn shares_dir(&self) -> anyhow::Result<PathBuf> {
+        shares_dir(&self.dir, explicit_state_dir()?.is_some())
+    }
+
+    pub fn is_share(&self) -> bool {
+        self.share
+    }
+
+    pub fn for_share(mut self) -> Self {
+        self.share = true;
+        self
+    }
+}
+
+/// Filesystem Unix sockets need a trailing NUL in sun_path on both supported OSes.
+pub const fn socket_path_limit() -> usize {
+    // SAFETY: zero is a valid representation of sockaddr_un; only its array length is read.
+    let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_path.len() - 1
+}
+
+pub fn check_socket(path: &Path) -> anyhow::Result<()> {
+    if path.as_os_str().as_bytes().len() > socket_path_limit() {
+        bail!("share socket path is too long; use a shorter --state-dir or TUNNEL_STATE_DIR");
+    }
+    Ok(())
+}
+
+/// Pure selection, also used by listing commands before any share exists.
+fn shares_dir(root: &Path, explicit: bool) -> anyhow::Result<PathBuf> {
+    let shares = root.join("shares");
+    if check_socket(&shares.join("0123456789/daemon.sock")).is_ok() {
+        return Ok(shares);
+    }
+    if explicit {
+        check_socket(&shares.join("0123456789/daemon.sock"))?;
+    }
+    Ok(PathBuf::from(format!("/tmp/tunnel-{}", uid())).join("shares"))
 }
 
 fn state_dir(explicit: Option<PathBuf>, xdg_runtime: Option<PathBuf>) -> PathBuf {
@@ -171,12 +217,17 @@ fn parse_env_token(value: Option<OsString>) -> anyhow::Result<Option<String>> {
     Ok(Some(token))
 }
 
-fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
     }
+    check_private_dir(dir)
+}
+
+/// Inspect an existing directory without recreating one being concurrently removed.
+pub(crate) fn check_private_dir(dir: &Path) -> anyhow::Result<()> {
     // Checked after creation so a directory or symlink planted in /tmp by
     // another user is refused rather than trusted.
     let meta = fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
@@ -235,6 +286,27 @@ pub(crate) fn resolve_target(flag: Option<String>) -> anyhow::Result<Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_socket_limits_and_default_fallback_are_deterministic() {
+        let xdg = std::env::temp_dir().join(format!("tunnel-xdg-{}", rand::random::<u64>()));
+        let long = xdg.join("x".repeat(100));
+        fs::create_dir_all(&long).unwrap();
+        let root = state_dir(None, Some(long));
+        let fallback = PathBuf::from(format!("/tmp/tunnel-{}", uid())).join("shares");
+        assert_eq!(shares_dir(&root, false).unwrap(), fallback);
+        assert!(shares_dir(&root, true).unwrap_err().to_string().contains("shorter"));
+        let short = PathBuf::from(format!("/tmp/tunnel-{}", uid()));
+        assert_eq!(shares_dir(&short, false).unwrap(), short.join("shares"));
+        assert_eq!(shares_dir(&short, true).unwrap(), short.join("shares"));
+        let limit = socket_path_limit();
+        assert_eq!(limit, if cfg!(target_os = "macos") { 103 } else { 107 });
+        assert!(check_socket(Path::new(&format!("/{}", "a".repeat(limit - 1)))).is_ok());
+        assert!(check_socket(Path::new(&format!("/{}", "a".repeat(limit)))).is_err());
+        // Byte lengths, not character counts.
+        assert!(check_socket(Path::new(&format!("/{}", "é".repeat(limit / 2 + 1)))).is_err());
+        fs::remove_dir_all(xdg).unwrap();
+    }
 
     #[test]
     fn targets_are_unicast_ip_literals_only() {

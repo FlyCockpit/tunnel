@@ -34,14 +34,18 @@ fn token_matches(head: &str, expected: &str) -> bool {
 }
 /// Bind `127.0.0.1:<port>` for [`serve_http`]. A taken port only disables
 /// the endpoint (`None`); the ICE file still works.
-pub async fn bind_http(port: u16) -> Option<TcpListener> {
+pub async fn bind_http(port: u16, share: bool) -> Option<TcpListener> {
     match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
         Ok(l) => {
             info!(port, "ICE HTTP endpoint listening");
             Some(l)
         }
         Err(e) => {
-            warn!(port, error = %e, "ICE HTTP endpoint disabled");
+            if share && e.kind() == std::io::ErrorKind::AddrInUse {
+                info!(port, "ICE HTTP endpoint owned by another daemon; using the share ICE file");
+            } else {
+                warn!(port, error = %e, "ICE HTTP endpoint disabled");
+            }
             None
         }
     }

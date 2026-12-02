@@ -723,22 +723,30 @@ you approve it in the browser (see above). Without a browser,
 
 ```sh
 tunnel login                # on the laptop; paste tnenr_…@tunnel.example.com
-tunnel share 3000           # prints a one-time link
-tunnel share 5173 --public  # same tunnel, now public
-tunnel link --reusable      # another link
-tunnel links                # list the links; `tunnel unlink <id>` revokes one
-tunnel unshare              # deletes the tunnel
+tunnel share 3000                 # a new background share; prints its id and a one-time link (1 h)
+tunnel share 5173 --to <id>       # add a port to that share
+tunnel share 8080 --public        # another, independent share
+tunnel status                     # every share on this machine
+tunnel link <id> --reusable       # another link
+tunnel links <id>                 # list the links; `tunnel unlink <link id>` revokes one
+tunnel unshare <id>               # deletes that share's tunnel (`--all`: every share)
 ```
+
+Each share has its own tunnel, daemon and folder, so several agents or projects
+on one machine do not affect each other. Without a target, `link`, `links` and
+`unshare` act only when the machine has exactly one share; with several they
+list them. A share can also be named by its `--name` when only one has it.
 
 `tunnel share --password` prints each preview's URL and, as `login_url` in
 `--json`, the sign-in page to hand to people (the preview URL itself answers
 non-browser clients with a 401). `tunnel status --json` adds the tunnel's
 `mode` (`link`, `password` or `public`) and, in password mode, `username`
 (never the password) and each port's `login_url`, when this machine's login
-can read the tunnel. `share --for=8h` makes its own tunnel and ends it by
-itself; `--ttl` (exclusive with `--for`) sets the lifetime of a share the
-daemon keeps until `tunnel unshare`. `tunnel help agent` prints the agent
-skill (`docs/agent/SKILL.md`).
+can read the tunnel. `share` also prints where the owner opens the preview signed
+in (`open_url` in `--json`). A plain share outlives the command, for `--ttl` or
+until `tunnel unshare`. `share --for=8h` ends by itself and `share --until-exit`
+ends with the command (Ctrl-C, SIGTERM or SIGHUP). `tunnel help agent` prints the
+agent skill (`docs/agent/SKILL.md`).
 
 The login code is single-use and expires after 15 minutes. Enrollment exchanges
 it for a long-lived `tncli_` client token saved locally; it lasts until the client

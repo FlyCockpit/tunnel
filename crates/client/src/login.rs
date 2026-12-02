@@ -382,6 +382,23 @@ impl<'a> Api<'a> {
         (outcome, ui)
     }
 
+    /// Owner entry point, separate from visitor credentials.
+    pub async fn owner_url(&self, id: &str) -> Option<String> {
+        let body = tokio::time::timeout(Duration::from_secs(2), async {
+            self.req(reqwest::Method::GET, "/v1/server").send().await?.error_for_status()?.json::<Value>().await
+        })
+        .await
+        .ok()?
+        .ok()?;
+        let origin = body["ui_origin"].as_str()?;
+        let url = reqwest::Url::parse(origin).ok()?;
+        if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
+        {
+            return None;
+        }
+        Some(format!("{}/tunnels#{id}", url.origin().ascii_serialization()))
+    }
+
     pub async fn create_tunnel(
         &self,
         label: &str,

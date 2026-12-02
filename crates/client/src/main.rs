@@ -22,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(name = "tunnel", version, about = "Expose sandbox ports through Tunnel", disable_help_subcommand = true)]
 struct Cli {
-    /// State directory (absolute): one daemon and one tunnel per directory.
+    /// Root state directory (absolute); independent shares live under shares/<id>.
     /// Default `$TUNNEL_STATE_DIR`, else `$XDG_RUNTIME_DIR/tunnel`, else `/tmp/tunnel-<uid>`.
     #[arg(long, global = true, value_name = "DIR")]
     state_dir: Option<std::path::PathBuf>,
@@ -52,6 +52,9 @@ enum Cmd {
     },
     /// Print the current ICE (STUN/TURN) config, or run a command with it in the environment.
     Ice {
+        /// Select a share when there is no root daemon.
+        #[arg(long)]
+        share: Option<String>,
         #[arg(long, value_enum, default_value_t = IceFormat::Json)]
         format: IceFormat,
         /// Ask the server for a new credential even if the cached one is fresh.
@@ -63,7 +66,7 @@ enum Cmd {
         #[arg(last = true, requires = "exec", value_name = "CMD")]
         command: Vec<String>,
     },
-    /// Stop the daemon and forget exposed ports (deletes a tunnel `share` created).
+    /// Stop the root daemon and forget exposed ports. Shares keep running.
     Stop,
     /// Log this machine in: `tunnel login https://<server>` asks you to approve
     /// it in the browser; `tunnel login` with the code `tunnel-server client add`
@@ -84,6 +87,12 @@ enum Cmd {
     /// Share local ports from a logged-in machine. Default access: a one-time link per port.
     #[command(after_long_help = SHARE_NOTES)]
     Share {
+        /// Add ports to an existing share (id or unique name).
+        #[arg(long, conflicts_with_all = ["ttl", "label", "for_s", "until_exit"])]
+        to: Option<String>,
+        /// Stay in the foreground until interrupted, then unshare. Lifetime comes from --ttl.
+        #[arg(long, conflicts_with = "for_s")]
+        until_exit: bool,
         #[arg(required = true, num_args = 1.., value_parser = clap::value_parser!(u16).range(1..))]
         ports: Vec<u16>,
         /// Anyone with the URL can open it (for members only if an admin allowed public previews for them, or the server's `allow_public_for_clients` is on).
@@ -100,7 +109,7 @@ enum Cmd {
         username: Option<String>,
         /// How long the tunnel lives, e.g. 30m, 8h, 2d, or `never` (only if your
         /// account's tunnel lifetime is Unlimited); the daemon keeps it up after
-        /// this command ends, until `tunnel unshare`. Not with --for.
+        /// this command ends, until `tunnel unshare <id>`. Not with --for.
         #[arg(long, default_value = "8h", value_parser = login::parse_ttl)]
         ttl: login::Ttl,
         /// Stay in the foreground, then unshare: `--for` (1h) or `--for=30m`;
@@ -113,7 +122,7 @@ enum Cmd {
         label: Option<String>,
         /// Display name for people, e.g. --name "Checkout redesign": shown first in the web UI's
         /// tunnel list and in `tunnel status`. A label only: the URL keeps its random id and the
-        /// name need not be unique. On a running share it renames the tunnel; links keep working.
+        /// name need not be unique. With --to it renames that share; links keep working.
         /// Up to 80 characters, no control characters.
         #[arg(long, value_name = "NAME", value_parser = login::parse_name)]
         name: Option<String>,
@@ -127,13 +136,15 @@ enum Cmd {
     },
     /// Print a new access link for what this machine is sharing.
     Link {
+        /// Tunnel id or unique share name.
+        target: Option<String>,
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
         /// Usable more than once until it expires.
         #[arg(long)]
         reusable: bool,
         /// How long the link works, e.g. 10m, 1h.
-        #[arg(long, default_value = "10m", value_parser = login::parse_duration)]
+        #[arg(long, default_value = "1h", value_parser = login::parse_duration)]
         ttl: u64,
         /// A note shown by `tunnel links` and the web UI, e.g. who got the link.
         #[arg(long)]
@@ -144,6 +155,8 @@ enum Cmd {
     },
     /// List the access links of what this machine is sharing (their URLs are not stored).
     Links {
+        /// Tunnel id or unique share name.
+        target: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -151,12 +164,17 @@ enum Cmd {
     Unlink {
         /// The link id.
         id: String,
+        #[arg(long)]
+        share: Option<String>,
     },
     /// Stop sharing: delete the shared tunnel and stop its daemon. With
     /// ports, stop sharing only those (the tunnel goes once none are left).
     Unshare {
-        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
-        ports: Vec<u16>,
+        /// Optional share target first, followed by ports.
+        args: Vec<String>,
+        /// Remove every share, including ended records.
+        #[arg(long, conflicts_with = "args")]
+        all: bool,
     },
     /// Help for a command, or `tunnel help agent`: how AI agents should share apps with tunnel.
     Help {
@@ -167,7 +185,10 @@ enum Cmd {
     /// target come from TUNNEL_TOKEN, TUNNEL_SERVER and TUNNEL_TARGET_HOST (or the
     /// state dir's saved tunnel); ports from `expose` over the state dir's socket.
     /// Exits 3 when the tunnel is gone or its token rejected, 4 when replaced.
-    Daemon,
+    Daemon {
+        #[arg(long, hide = true)]
+        share_daemon: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -182,7 +203,7 @@ pub enum IceFormat {
 
 fn main() {
     let cli = Cli::parse();
-    let is_daemon = matches!(cli.cmd, Cmd::Daemon);
+    let is_daemon = matches!(cli.cmd, Cmd::Daemon { .. });
     init_tracing(is_daemon);
     // Fails only if a provider is already installed, which is fine.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -217,21 +238,22 @@ fn main() {
 
 /// `tunnel share --help` notes on how visitors get in.
 const SHARE_NOTES: &str = "\
+Plain share creates an independent background share that outlives your agent and shell.
+Record its id; always target it in link, links, unlink --share and unshare. Never act on
+someone else's share. --to <id|name> adds ports; --name renames only with --to.
+
+Use --for only when the human wants a share that ends by itself; use --until-exit only
+when it should end with this command. Both unshare on Ctrl-C, SIGTERM and SIGHUP.
+--ttl (default 8h) sets background and --until-exit lifetimes. --for and --ttl are exclusive.
+Use public access and --ttl never only when the human asks and the account permits it.
+
+Send the owner to open_url (Open it signed in). Links are for other people: by default
+they work once, within 1 hour, capped to the tunnel's remaining life.
 Visitors' browsers get the sign-in page: a link, or the password form. Only page loads
 (`Sec-Fetch-Dest: document`, `iframe` or `frame`; without that header, `Accept: text/html`)
-are redirected to it. Anything else (curl, fetch, an agent) gets 401, in password mode too.
-In password mode, give people the `login_url` from --json (or the \"sign in\" line), not `url`.
-
-To leave a share up for a while, use `--for=8h --json` (in the background): it makes its own
-tunnel and ends by itself. --ttl and --for are exclusive; --ttl is for a share the daemon
-keeps until `tunnel unshare`. A machine has one daemon: if `tunnel status --json` shows a
-running tunnel someone else started, a new share takes the daemon over, so ask first; never
-unshare a tunnel someone else started: check
-`tunnel status --json` first.
-
-Name the share for people: --name \"Checkout redesign\" shows first in the web UI and in
-`tunnel status`. It is a label only: the URL keeps its random id; on a running share,
---name renames it and every link keeps working.
+are redirected. Anything else (curl, fetch, an agent) gets 401, in password mode too.
+In password mode give visitors login_url, username and password; never use HTTP Basic.
+Respect account limits; never delete other shares to make room.
 
 AI agents: `tunnel help agent`.";
 
@@ -261,22 +283,37 @@ async fn run(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Expose { ports, target } => commands::expose(ports, target).await,
         Cmd::Unexpose { port } => commands::unexpose(port).await,
         Cmd::Status { json } => commands::status(json).await,
-        Cmd::Ice { format, fresh, exec: _, command } => commands::ice(format, fresh, command).await,
+        Cmd::Ice { format, fresh, exec: _, command, share } => commands::ice(format, fresh, command, share).await,
         Cmd::Stop => commands::stop().await,
         Cmd::Login { code, name, no_browser } => share::login(code.as_deref(), name.as_deref(), !no_browser).await,
         Cmd::Logout => share::logout().await,
-        Cmd::Share { ports, public, password, link, username, ttl, for_s, label, name, target, json } => {
+        Cmd::Share {
+            ports,
+            public,
+            password,
+            link,
+            username,
+            ttl,
+            for_s,
+            until_exit,
+            to,
+            label,
+            name,
+            target,
+            json,
+        } => {
             let access = share::ShareAccess { public, password, link, username };
-            let foreground = for_s.map(|duration_s| share::Foreground { duration_s });
-            share::share(ports, access, ttl, label, name, target, share::Output { json }, foreground).await
+            let foreground =
+                if until_exit || for_s.is_some() { Some(share::Foreground { duration_s: for_s }) } else { None };
+            share::share(ports, access, ttl, label, name, target, share::Output { json }, foreground, to).await
         }
-        Cmd::Link { port, reusable, ttl, label, json } => {
-            share::link(port, reusable, ttl, label, share::Output { json }).await
+        Cmd::Link { target, port, reusable, ttl, label, json } => {
+            share::link(target, port, reusable, ttl, label, share::Output { json }).await
         }
-        Cmd::Links { json } => share::links(json).await,
-        Cmd::Unlink { id } => share::unlink(&id).await,
-        Cmd::Unshare { ports } => share::unshare(ports).await,
-        Cmd::Daemon => daemon::run().await.map(|()| 0),
+        Cmd::Links { target, json } => share::links(target, json).await,
+        Cmd::Unlink { id, share } => share::unlink(&id, share).await,
+        Cmd::Unshare { args, all } => share::unshare(args, all).await,
+        Cmd::Daemon { share_daemon } => daemon::run(share_daemon).await.map(|()| 0),
     }
 }
 
@@ -351,45 +388,67 @@ mod tests {
     }
 
     #[test]
-    fn agent_skill_and_share_help_cover_password_mode_and_unshare_safety() {
+    fn agent_skill_and_share_help_describe_independent_background_shares() {
         for needle in [
+            "background share",
+            "outlives",
+            "Record",
+            "open_url",
+            "1 hour",
+            "--until-exit",
+            "Never act on a share you did",
             "login_url",
-            "`Sec-Fetch-Dest: document`",
-            "`Accept: text/html`",
-            "gets **401**, in\n  password mode too",
-            "--for=8h --json",
-            "`--ttl` and `--for` are exclusive",
-            "**Never unshare a tunnel you did not create in this session.**",
-            "a new share (including `--for`) would take the daemon\n  over",
-            "check `tunnel status --json`",
-            "ask the human",
-            "**Name what you share** with `--name",
-            "It is a label only: the URL keeps its random id",
+            "Sec-Fetch-Dest: document",
+            "Accept: text/html",
+            "401",
         ] {
             assert!(AGENT_SKILL.contains(needle), "skill lacks {needle:?}");
         }
         let help = <Cli as clap::CommandFactory>::command()
             .find_subcommand_mut("share")
-            .expect("share")
+            .unwrap()
             .render_long_help()
             .to_string();
         for needle in [
+            "independent background share",
+            "outlives",
+            "--to",
+            "--until-exit",
+            "Open it signed in",
+            "1 hour",
+            "login_url",
             "Sec-Fetch-Dest: document",
             "Accept: text/html",
-            "gets 401, in password mode too",
-            "`login_url`",
-            "--for=8h --json",
-            "--ttl and --for are exclusive",
-            "check\n`tunnel status --json` first",
-            "a new share takes the daemon over",
-            "Not with --for",
-            "Not with --ttl",
-            "--name \"Checkout redesign\" shows first in the web UI",
-            "the URL keeps its random id",
-            "Up to 80 characters",
+            "401",
         ] {
-            assert!(help.contains(needle), "share --help lacks {needle:?}:\n{help}");
+            assert!(help.contains(needle), "share help lacks {needle:?}");
         }
+        for doc in [AGENT_SKILL, SHARE_NOTES] {
+            assert!(!doc.contains("takes the daemon over"));
+            assert!(!doc.contains("check `tunnel status --json` first"));
+        }
+    }
+
+    #[test]
+    fn new_share_argument_conflicts_and_link_default() {
+        for extra in [vec!["--ttl", "1h"], vec!["--label", "tag"], vec!["--for"], vec!["--until-exit"]] {
+            let mut args = vec!["tunnel", "share", "3000", "--to", "abcdefghij"];
+            args.extend(extra);
+            assert_eq!(Cli::try_parse_from(args).err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Cli::try_parse_from(["tunnel", "share", "3000", "--to", "abcdefghij"]).is_ok());
+        assert!(Cli::try_parse_from(["tunnel", "share", "3000", "--until-exit", "--ttl", "never"]).is_ok());
+        for args in [
+            vec!["tunnel", "share", "3000", "--until-exit", "--for"],
+            vec!["tunnel", "unshare", "--all", "3000"],
+            vec!["tunnel", "unshare", "--all", "abcdefghij"],
+        ] {
+            assert_eq!(Cli::try_parse_from(args).err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let Cmd::Link { ttl, .. } = Cli::try_parse_from(["tunnel", "link", "abcdefghij"]).unwrap().cmd else {
+            panic!("link")
+        };
+        assert_eq!(ttl, 3600);
     }
 
     #[test]

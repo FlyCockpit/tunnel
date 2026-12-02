@@ -2,7 +2,6 @@
 
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::time::Duration;
 
 use anyhow::bail;
 use tokio::net::UnixStream;
@@ -24,8 +23,12 @@ pub async fn expose(ports: Vec<u16>, target: Option<String>) -> anyhow::Result<i
     // (the daemon falls back to its saved server, then the build-time default).
     let server = env_nonempty(ENV_SERVER).or_else(|| crate::login::Login::load().ok().flatten().map(|l| l.server));
     let target = resolve_target(target)?;
-    let req = Request::Expose { ports, token: env_token()?, server, target };
-    match ask(req, true, Report::Text).await? {
+    let paths = Paths::resolve()?;
+    let token = env_token()?;
+    let saved = crate::state::Persisted::load(&paths.state_file);
+    crate::share::guard_legacy(&paths, token.as_deref().or_else(|| saved.as_ref().map(|p| p.token.as_str()))).await?;
+    let req = Request::Expose { ports, token, server, target };
+    match ask(&paths, req, true, Report::Text).await? {
         Answer::Response(resp) => {
             let status = expect_status(resp)?;
             status.print(false);
@@ -37,7 +40,8 @@ pub async fn expose(ports: Vec<u16>, target: Option<String>) -> anyhow::Result<i
 }
 
 pub async fn unexpose(port: u16) -> anyhow::Result<i32> {
-    match ask(Request::Unexpose { port, expect: None }, false, Report::Text).await? {
+    let paths = Paths::resolve()?;
+    match ask(&paths, Request::Unexpose { port, expect: None }, false, Report::Text).await? {
         Answer::Response(resp) => {
             let status = expect_status(resp)?;
             status.print(false);
@@ -49,30 +53,12 @@ pub async fn unexpose(port: u16) -> anyhow::Result<i32> {
 }
 
 pub async fn status(json: bool) -> anyhow::Result<i32> {
-    let report = if json { Report::Json } else { Report::Text };
-    let status = match ask(Request::Status, false, report).await? {
-        Answer::Response(resp) => expect_status(resp)?,
-        Answer::Exit(code) => return Ok(code),
-        Answer::Stopped => Status::stopped(),
-    };
-    let info = match &status.tunnel_id {
-        Some(id) => server_tunnel(id).await,
-        None => None,
-    };
-    status.print_access(json, info.as_ref().map(|i| &i.access), info.as_ref().and_then(|i| i.name.as_deref()));
-    Ok(status.exit_code())
+    crate::share::status(json).await
 }
 
-/// The tunnel's access settings and name, when this machine's login can
-/// read it (best effort: nothing when logged out, offline, or not its tunnel).
-async fn server_tunnel(tunnel_id: &str) -> Option<crate::login::TunnelInfo> {
-    let login = crate::login::Login::load().ok().flatten()?;
-    let api = crate::login::Api::new(&login).ok()?;
-    tokio::time::timeout(Duration::from_secs(5), api.tunnel(tunnel_id)).await.ok()?.ok()?
-}
-
-pub async fn ice(format: IceFormat, fresh: bool, exec: Vec<String>) -> anyhow::Result<i32> {
-    let (config, ice_file, endpoint) = match ask(Request::Ice { fresh }, false, Report::Text).await? {
+pub async fn ice(format: IceFormat, fresh: bool, exec: Vec<String>, target: Option<String>) -> anyhow::Result<i32> {
+    let paths = crate::share::ice_paths(Paths::resolve()?, target.as_deref()).await?;
+    let (config, ice_file, endpoint) = match ask(&paths, Request::Ice { fresh }, false, Report::Text).await? {
         Answer::Response(Response::Ice { ice, ice_file, ice_url, ice_token }) => {
             (ice, ice_file, ice_url.zip(ice_token))
         }
@@ -87,7 +73,12 @@ pub async fn ice(format: IceFormat, fresh: bool, exec: Vec<String>) -> anyhow::R
     }
     if let Some((program, args)) = exec.split_first() {
         // Replaces this process, so the command keeps the caller's stdio and exit status.
-        let err = std::process::Command::new(program).args(args).envs(vars).exec();
+        let err = std::process::Command::new(program)
+            .args(args)
+            .env_remove("TUNNEL_ICE_URL")
+            .env_remove("TUNNEL_ICE_TOKEN")
+            .envs(vars)
+            .exec();
         bail!("exec {program}: {err}");
     }
     match format {
@@ -100,9 +91,8 @@ pub async fn ice(format: IceFormat, fresh: bool, exec: Vec<String>) -> anyhow::R
 
 pub async fn stop() -> anyhow::Result<i32> {
     let paths = Paths::resolve()?;
-    // A tunnel `share` created is deleted on the server, not just disconnected.
-    let deleted = crate::share::delete_shared(&paths).await;
-    stop_daemon(&paths, deleted, false).await
+    crate::share::guard_legacy(&paths, None).await?;
+    stop_daemon(&paths, true, false).await
 }
 
 /// Stop the daemon and remove its state; `quiet` keeps stdout clean (for `--json`).
@@ -140,13 +130,7 @@ mod tests {
     async fn stop_still_stops_daemon_and_fails_when_shared_deletion_failed() {
         let dir = std::env::temp_dir().join(format!("tunnel-stop-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
-        let paths = Paths {
-            socket: dir.join("daemon.sock"),
-            state_file: dir.join("state.json"),
-            log_file: dir.join("daemon.log"),
-            lock_file: dir.join("daemon.lock"),
-            dir,
-        };
+        let paths = Paths::at(dir);
         std::fs::write(&paths.state_file, b"state").unwrap();
         std::fs::write(paths.dir.join("share.json"), b"retry").unwrap();
         let listener = UnixListener::bind(&paths.socket).unwrap();

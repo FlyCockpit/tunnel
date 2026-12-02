@@ -3,154 +3,135 @@ name: tunnel
 description: Share a local web app (dev server, preview) with a specific person through the user's Tunnel server, using the `tunnel` CLI. Use when the user asks to show, share or send a running local app, port or preview to someone, or to stop sharing it.
 ---
 
-# Sharing a local app with `tunnel`
+# Share an app with Tunnel
 
 `tunnel` exposes ports of this machine at `https://<port>-<id>.<preview zone>`
 on the user's own Tunnel server. Visitors need an **access link** unless the
 user asked for something else.
 
-## Before you start
-
-- `tunnel status --json` shows whether this machine is sharing, its ports and
-  (when it can read the tunnel) its `mode` (`link`, `password` or `public`)
-  and, in password mode, the `username` and each port's `login_url`. Run it
-  **before** you share. A machine has one tunnel daemon: if `state` is not
-  `stopped`, a tunnel is already running and it is not yours. `share` may add
-  your ports to it, and a new share (including `--for`) would take the daemon
-  over and cut that tunnel off. Ask the human before sharing then.
 - If a command says "not logged in", ask the user to run
   `tunnel login https://<their server>` and approve the machine in their
   browser. Do not try to log in yourself, and never ask for their password.
-- Make sure the app is listening on the port first (e.g. `curl -sI http://127.0.0.1:3000`).
+- Make sure the app is listening first (e.g. `curl -sI http://127.0.0.1:3000`).
 
-## Share
+Use plain `share` by default. It creates an independent background share that
+outlives the agent and its shell:
 
 ```sh
-tunnel share 3000 --name "Checkout redesign" --json   # link-only tunnel (8 h); one single-use link per port
-tunnel share 3000 5173 --ttl 1h --name "API + UI" --json  # several ports, shorter lifetime
+tunnel share 3000 --name "Checkout redesign" --json
 ```
 
-**Name what you share** with `--name "<what it is>"` (up to 80 characters):
-the user sees it first in the web UI's tunnel list and in `tunnel status`,
-instead of a random id. It is a label only: the URL keeps its random id, the
-name need not be unique, and `--name` on a share that is already running
-renames it without changing any link. Describe the app ("Checkout redesign",
-"Docs preview, PR 412"); never put secrets, passwords or links in a name.
+Record the `tunnel` id printed by this command. Always target that id in
+`link`, `links`, `unlink --share`, and `unshare`. Never act on a share you did
+not create. Each share has its own daemon; other agents can share independently.
 
-`--json` prints one line you can parse:
+Name what you share with `--name` (up to 80 characters). Names need not be
+unique; the id is the reliable handle. Names are labels: the URL keeps its
+random id. Do not put secrets or credentials in a name.
+
+`--json` prints one object, including `tunnel`, `name`, `mode`, `expires_at`,
+`links`, and, when the server supplies an HTTPS UI origin, `open_url`:
 
 ```json
-{"tunnel":"ab12cd3efg","name":"Checkout redesign","mode":"link","expires_at":1795400000,
- "links":[{"port":3000,"url":"https://…","connected":true,"id":"lk…","expires_at":1795370000,"single_use":true}]}
+{"tunnel":"ab12cd3efg","name":"Checkout redesign","mode":"link",
+ "expires_at":1795400000,"open_url":"https://ui.example.com/tunnels#ab12cd3efg",
+ "links":[{"port":3000,"url":"https://…","connected":true,"id":"lk…",
+           "expires_at":1795370000,"single_use":true}]}
 ```
 
-- Give the `url` **only to the user**, and say it works once, within 10
-  minutes. For another person, make another link (one link per person).
-- `"connected": false` means the port is not reachable yet: check that the
-  app is running, then `tunnel status --json`.
-- `"traffic_limited": true` means the user's account has used its monthly
-  traffic: visitors will see "Traffic limit reached". Tell the user; only a
-  server admin can raise the limit.
-- An HTTP 429 or 422 naming a limit (live tunnels, machines, tunnel lifetime)
-  is the account's limit: tell the user what it says (it names who can raise
-  it); do not delete tunnels you did not create to make room.
-- Never use `--public` unless the user explicitly asked for a public URL.
-  Members' public previews are refused unless an admin allowed them; do not
-  look for workarounds.
-- `--password` (with `TUNNEL_SHARE_PASSWORD` set) is for when the user asks
-  for a shared password instead of links. See Password mode below.
+Send the owner to `open_url` (the text output calls it **Open it signed in**).
+They sign in there to open and manage their share. Access links are for other
+people: one per person, single-use, valid for 1 hour by default, capped to the
+tunnel's remaining life. Do not mint a new link for the owner. If `open_url`
+is absent, say that the server did not provide its owner page.
 
-### Password mode
+## Lifetime
+
+Background shares live for 8 hours by default. Use `--ttl 30m`, `--ttl 8h`,
+or `--ttl 2d` when requested, within the account's limits. Use `--ttl never`
+only when the human asks for an unlimited share and the account permits it.
+`never_expires: true` identifies that result.
+
+Use `--for` only when the human wants a share that ends by itself:
 
 ```sh
-TUNNEL_SHARE_PASSWORD=… tunnel share 3000 --password --for=8h --json
+tunnel share 3000 --for=30m --json   # bare --for means 1h
 ```
 
-```json
-{"tunnel":"ab12cd3efg","mode":"password","expires_at":1795400000,"username":"preview",
- "links":[{"port":3000,"url":"https://3000-ab12cd3efg.<zone>/","connected":true,
-           "login_url":"https://<zone>/__login?to=3000-ab12cd3efg&next=%2F"}]}
-```
-
-- Give the human the **`login_url`** (plus the username and password): it
-  opens the sign-in form, which then goes to the preview.
-- The gate redirects to the sign-in form only for page loads: requests with
-  `Sec-Fetch-Dest: document` (or `iframe`/`frame`), or, without that header,
-  `Accept: text/html`. Everything else (curl, `fetch`, you) gets **401**, in
-  password mode too; its body names the `login_url` (JSON with
-  `Accept: application/json`). A 401 from `curl` therefore does not mean the
-  share is broken. Never send the password over HTTP Basic: there is none.
-
-### For a fixed time, or "leave this up"
-
-When the share should end by itself (a demo, a review session), or the human
-says to leave it up, run it with `--for` in the background:
+It stays in the foreground, then unshares after that duration. Use
+`--until-exit` only when the share should end with the command:
 
 ```sh
-tunnel share 3000 --for=30m --json   # prints the JSON line, waits, then unshares (bare --for: 1h)
-tunnel share 3000 --for=8h --json    # "leave this up": ends by itself after 8 h
+tunnel share 3000 --until-exit --ttl 8h --json
 ```
 
-It always makes a **new** tunnel, deletes it when the time is up, on Ctrl-C
-or SIGTERM, and its lifetime is the `--for` duration, so it also ends if the
-process is killed. Stop it with SIGTERM to end early. It refuses only while an
-earlier `tunnel share` from this machine is still up; a tunnel started any
-other way (e.g. `tunnel expose`) it would take over, because it uses the
-machine's one daemon. So check `tunnel status --json` first (see Before you
-start).
+Both modes create their own share and unshare on Ctrl-C, SIGTERM, or SIGHUP.
+`--for` and `--until-exit` are exclusive; `--for` and `--ttl` are exclusive.
+`--until-exit` uses `--ttl` (8h by default; `never` is allowed when requested).
+If the server expires the share, the foreground command ends normally.
 
-`--ttl` and `--for` are exclusive. Pick `--for` for anything you start;
-`--ttl` (default 8h) is for a share the daemon keeps up in the background,
-after your process ends, until someone runs `tunnel unshare`, and it reuses
-the machine's current shared tunnel if there is one. `--ttl never` (only when
-the account's tunnel lifetime is Unlimited, and only when the user asks for a
-share that stays up) makes a tunnel that never expires; `"never_expires": true`
-in the JSON.
-
-## More links
+To add ports, rename, or change access on your existing share:
 
 ```sh
-tunnel link --json                          # a new single-use link, valid 10 minutes
-tunnel link --label bob --json              # note who got it (shown by `tunnel links` and the web UI)
-tunnel link --port 5173 --ttl 1h --json     # for one port, valid longer
-tunnel link --reusable --json               # works more than once until it expires: only if asked
-tunnel links --json                         # the links so far: id, label, used_at, expires_at (no URLs)
-tunnel unlink <ID>                          # revoke one link and end the visits it allowed
+tunnel share 5173 --to ab12cd3efg --name "API + UI" --json
 ```
 
-A link that was already opened shows "access required" to the next visitor:
-make a new one. If a link went to the wrong person, `tunnel unlink` it.
+`--to` cannot change lifetime or label and cannot use either foreground mode.
 
-## Stop
+## Visitors and links
 
 ```sh
-tunnel unshare            # deletes the tunnel and stops its daemon (says "nothing shared" if there is none)
-tunnel unshare 5173       # stop sharing one port; the tunnel goes once no port is left
+tunnel link ab12cd3efg --label bob --json  # once, within 1 hour
+tunnel link ab12cd3efg --port 5173 --ttl 30m --json
+tunnel links ab12cd3efg --json             # ids, labels, use and expiry; no URLs
+tunnel unlink <LINK-ID> --share ab12cd3efg  # revoke and end visits it allowed
+tunnel unshare ab12cd3efg 5173             # remove one port
+tunnel unshare ab12cd3efg                  # remove your share
 ```
 
-**Never unshare a tunnel you did not create in this session.** Someone may be
-using it (the human, or a person they sent it to). Before `tunnel unshare`,
-check `tunnel status --json`: if the tunnel is not the one your own `share`
-printed, or it was already there before you shared, ask the human instead.
-A share you started with `--for` ends by itself; stop it with SIGTERM.
+Use reusable links only when requested. A used link requires a new link for
+another visitor. Revoke a link sent to the wrong person.
 
-Unshare your own share when the user is done or when the task ends; do not
-leave tunnels running "just in case". The user can also see and delete
-tunnels and links in the server's web UI.
+Use `--public` only when the human explicitly requests public access. Public
+previews may be refused by the server; do not work around that rule.
 
-`tunnel logout` revokes this machine's server login and ends all its tunnels,
-via `DELETE /v1/login`, then removes its local login. Only 204 confirms
-revocation; 401 means the login was already invalid. Offline, on timeout, or
-with any other answer, it still removes the local login and says the server
-did not confirm revocation and the login may still be valid. Remove the
-machine under Machines in the web UI (the output includes its URL when known)
-to ensure revocation. Use logout only when the user asks to log this machine out.
+For a shared password, when requested:
+
+```sh
+TUNNEL_SHARE_PASSWORD=… tunnel share 3000 --password --name "Review" --json
+```
+
+The default username is `preview`; `--username` overrides it. Give visitors
+the `login_url`, username and password. Give the owner `open_url`.
+The gate redirects only page loads: `Sec-Fetch-Dest: document` (or
+`iframe`/`frame`), or `Accept: text/html` without that header. Anything else
+(curl, fetch, an agent) gets **401**, in password mode too. Its body names
+`login_url`; a curl 401 does not mean the app is broken. HTTP Basic is not supported.
+
+## Limits and troubleshooting
+
+- `connected: false`: check that the app is running, then inspect `tunnel status --json`.
+- `traffic_limited: true`: visitors see "Traffic limit reached". Tell the human;
+  only an admin can raise the limit.
+- HTTP 429 or 422 naming a live-tunnel, machine or lifetime limit: report what
+  the server says and who can raise it. Never delete another share to make room.
+- `status --json` lists all shares, including ended ones until a later new share
+  prunes their local directories. It is safe to inspect.
+- Errors go to stderr as `tunnel: …` with a non-zero exit code.
+- Exit 3 means deleted, expired or rejected; exit 4 means replaced by another client.
+
+`tunnel logout` revokes this machine's login with `DELETE /v1/login`, ends its
+tunnels, and removes the local login. Only use it when asked. A 204 confirms
+revocation; a 401 means the login was already invalid. Offline or on other
+answers, the output says the server did not confirm revocation and the login
+may still be valid. Remove the machine under Machines in the web UI to ensure
+revocation (the output includes its URL when known).
 
 ## Rules
 
-- Links are credentials: do not paste them into logs, commits, issues or
-  chats other than the one with the user.
-- Do not share ports the user did not ask for (databases, admin panels).
-- Do not change the server's settings or try other servers.
-- Errors go to stderr as `tunnel: …` with a non-zero exit code; exit 3 means
-  the tunnel was deleted or expired, 4 that another client took it over.
+- Share only requested ports, never unrelated databases or admin panels.
+- Links are credentials: keep them out of logs, commits, issues and unrelated chats.
+- Never write passwords, TURN credentials or preview hostnames into source files.
+- Do not change server settings or try other servers.
+- Unshare your own share when the human is done; preserve a background share
+  they asked to keep available after your shell ends.

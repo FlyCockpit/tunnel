@@ -16,7 +16,8 @@ use tunnel_protocol::{EXIT_REPLACED, EXIT_REVOKED, IceConfig, read_json_line, wr
 
 use crate::login::AccessInfo;
 use crate::paths::{
-    ENV_ICE_FILE, ENV_SERVER, ENV_TARGET, ENV_TOKEN, Paths, env_nonempty, env_token, validate_tunnel_token,
+    ENV_ICE_FILE, ENV_SERVER, ENV_STATE_DIR, ENV_TARGET, ENV_TOKEN, Paths, env_nonempty, env_token,
+    validate_tunnel_token,
 };
 use crate::state::{Persisted, resolve_server};
 
@@ -313,7 +314,7 @@ pub async fn ensure_daemon(
     server: Option<&str>,
     target: Option<&str>,
 ) -> anyhow::Result<Reach> {
-    let env_token = daemon_token(token, env_token())?;
+    let env_token = daemon_token(token, if paths.is_share() { Ok(None) } else { env_token() })?;
     if let Ok(stream) = UnixStream::connect(&paths.socket).await {
         return Ok(Reach::Running(stream));
     }
@@ -333,19 +334,21 @@ pub async fn ensure_daemon(
     }
     // Fail here rather than in the detached daemon, where the error would only reach the log.
     let persisted_server = state.as_ref().filter(|p| !new_token(p)).map(|p| p.server.as_str());
-    let server = server.map(str::to_string).or_else(|| env_nonempty(ENV_SERVER));
+    let server = server.map(str::to_string).or_else(|| (!paths.is_share()).then(|| env_nonempty(ENV_SERVER)).flatten());
     resolve_server(server.as_deref(), persisted_server)?;
 
     // The daemon itself removes a stale socket, under its lock file, so a
     // concurrently starting daemon's fresh socket is never deleted here.
-    let mut child = spawn_daemon(paths, env_token.as_deref(), server.as_deref(), target)?;
+    let mut start =
+        DaemonStart { child: spawn_daemon(paths, env_token.as_deref(), server.as_deref(), target)?, ready: false };
     let deadline = Instant::now() + SPAWN_WAIT;
     loop {
         if let Ok(stream) = UnixStream::connect(&paths.socket).await {
+            start.ready = true;
             return Ok(Reach::Running(stream));
         }
         // Exit 0 means another daemon won the lock; keep waiting for its socket.
-        if let Some(status) = child.try_wait().context("waiting for daemon")?
+        if let Some(status) = start.child.try_wait().context("waiting for daemon")?
             && !status.success()
         {
             if let Some(p) = Persisted::load(&paths.state_file).filter(|p| p.revoked) {
@@ -357,6 +360,22 @@ pub async fn ensure_daemon(
             bail!("daemon did not start within {}s; see {}", SPAWN_WAIT.as_secs(), paths.log_file.display());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Until a socket is available, cancellation must kill and reap our child.
+/// In particular it must finish before share cleanup can remove daemon.lock.
+struct DaemonStart {
+    child: Child,
+    ready: bool,
+}
+
+impl Drop for DaemonStart {
+    fn drop(&mut self) {
+        if !self.ready {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -388,10 +407,12 @@ fn spawn_daemon(
     let exe = std::env::current_exe().context("locating the tunnel executable")?;
     let log = open_log(paths)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon");
-    // An explicit state dir (flag or environment) must reach the daemon too.
-    if crate::paths::explicit_state_dir()?.is_some() {
-        cmd.arg("--state-dir").arg(&paths.dir);
+    cmd.arg("daemon").arg("--state-dir").arg(&paths.dir);
+    if paths.is_share() {
+        cmd.arg("--share-daemon");
+        for name in [ENV_TOKEN, ENV_TARGET, ENV_STATE_DIR, ENV_SERVER, ENV_ICE_FILE] {
+            cmd.env_remove(name);
+        }
     }
     if let Some(target) = target {
         cmd.env(ENV_TARGET, target);
@@ -404,7 +425,7 @@ fn spawn_daemon(
     if let Some(s) = server {
         cmd.env(ENV_SERVER, s);
     }
-    if let Some(file) = env_nonempty(ENV_ICE_FILE)
+    if let Some(file) = (!paths.is_share()).then(|| env_nonempty(ENV_ICE_FILE)).flatten()
         && let Ok(abs) = std::path::absolute(&file)
     {
         cmd.env(ENV_ICE_FILE, abs);
@@ -471,19 +492,16 @@ pub(crate) enum Answer {
 pub(crate) enum Report {
     /// The status as text on stdout.
     Text,
-    /// The status as JSON on stdout (`status --json`).
-    Json,
     /// One line on stderr, so stdout keeps its own JSON (`share --json`).
     Stderr,
 }
 
-pub(crate) async fn ask(req: Request, takeover: bool, report: Report) -> anyhow::Result<Answer> {
-    let paths = Paths::resolve()?;
+pub(crate) async fn ask(paths: &Paths, req: Request, takeover: bool, report: Report) -> anyhow::Result<Answer> {
     let (token, server, target) = match &req {
         Request::Expose { token, server, target, .. } => (token.as_deref(), server.as_deref(), target.as_deref()),
         _ => (None, None, None),
     };
-    let reach = ensure_daemon(&paths, takeover, token, server, target).await?;
+    let reach = ensure_daemon(paths, takeover, token, server, target).await?;
     let reach = match (reach, target) {
         (Reach::Running(mut stream), Some(_)) => {
             require_target_support(&mut stream).await?;
@@ -495,7 +513,7 @@ pub(crate) async fn ask(req: Request, takeover: bool, report: Report) -> anyhow:
         Reach::Running(stream) => match call(stream, &req, REQUEST_TIMEOUT).await? {
             Some(Response::Error { message }) => bail!("{message}"),
             Some(resp) => Ok(Answer::Response(resp)),
-            None => daemon_gone(&paths, report).map(Answer::Exit),
+            None => daemon_gone(paths, report).map(Answer::Exit),
         },
         Reach::Terminal(p, state) => Ok(Answer::Exit(report_terminal(&p, state, report))),
         Reach::Stopped => Ok(Answer::Stopped),
@@ -524,7 +542,6 @@ fn report_terminal(p: &Persisted, state: ConnState, report: Report) -> i32 {
     let status = Status::from_persisted(p, state);
     match report {
         Report::Text => status.print(false),
-        Report::Json => status.print(true),
         Report::Stderr => eprintln!("tunnel: {}", status.terminal_summary()),
     }
     status.exit_code()
@@ -639,17 +656,33 @@ mod tests {
         assert!(cmd.get_envs().any(|(name, value)| name == ENV_TOKEN && value == Some(token.as_ref())));
     }
 
+    #[tokio::test]
+    async fn cancelled_daemon_start_kills_and_reaps_child() {
+        let child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        {
+            let setup = async move {
+                let _start = DaemonStart { child, ready: false };
+                entered.send(()).unwrap();
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(setup);
+            tokio::select! {
+                _ = &mut setup => unreachable!(),
+                _ = ready => {}
+            }
+        }
+        // SAFETY: waitpid only inspects our child. ECHILD proves Drop reaped it.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+
     /// A daemon that answers every request with a status listing `features`.
     async fn fake_daemon(features: Vec<String>) -> Paths {
         let dir = std::env::temp_dir().join(format!("tunnel-cmd-test-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
-        let paths = Paths {
-            socket: dir.join("daemon.sock"),
-            state_file: dir.join("state.json"),
-            log_file: dir.join("daemon.log"),
-            lock_file: dir.join("daemon.lock"),
-            dir,
-        };
+        let paths = Paths::at(dir);
         let listener = UnixListener::bind(&paths.socket).unwrap();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {

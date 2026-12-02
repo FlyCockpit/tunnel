@@ -562,13 +562,37 @@ fn serves(p: &Persisted, e: &Expect) -> bool {
 }
 
 /// Entry point of the `daemon` subcommand (foreground; also what commands spawn).
-pub async fn run() -> anyhow::Result<()> {
+pub async fn run(share: bool) -> anyhow::Result<()> {
     harden_process();
-    let paths = Paths::resolve()?;
-    let Some(_lock) = lock_daemon(&paths)? else {
+    let paths = if share {
+        // Cleanup may already have removed this directory. Never recreate it:
+        // a delayed start must use the original daemon.lock inode or exit.
+        let dir = paths::explicit_state_dir()?.context("share daemon requires a state directory")?;
+        if !dir.exists() {
+            return Ok(());
+        }
+        if let Err(e) = paths::check_private_dir(&dir) {
+            if !dir.exists() {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        Paths::at(dir).for_share()
+    } else {
+        Paths::resolve()?
+    };
+    let lock = match lock_daemon(&paths) {
+        Err(_) if share && !paths.dir.exists() => return Ok(()),
+        result => result?,
+    };
+    let Some(_lock) = lock else {
         info!("another daemon holds the lock; exiting");
         return Ok(());
     };
+    if share && !share_start_allowed(&paths) {
+        info!("share was removed or is ending; exiting");
+        return Ok(());
+    }
 
     // An unreadable saved state (e.g. a malformed target) stops the daemon
     // rather than being replaced by defaults such as a loopback target.
@@ -602,7 +626,7 @@ pub async fn run() -> anyhow::Result<()> {
     let listener = UnixListener::bind(&paths.socket).with_context(|| format!("binding {}", paths.socket.display()))?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
 
-    let ice_file = paths::ice_file(&paths.dir);
+    let ice_file = if paths.is_share() { paths.dir.join("ice.json") } else { paths::ice_file(&paths.dir) };
     let ice_port = paths::ice_port();
     let ice_token = ice::load_or_create_token(&paths.dir).context("ICE endpoint token")?;
     info!(
@@ -611,7 +635,16 @@ pub async fn run() -> anyhow::Result<()> {
         ice_file = %ice_file.display(),
         "daemon starting"
     );
-    let ice_listener = endpoint::bind_http(ice_port).await;
+    let ice_listener = endpoint::bind_http(ice_port, paths.is_share()).await;
+    // Again, as the last thing before connecting: cleanup marks the record, then
+    // looks for the socket. Either the mark is seen here, or it comes later and
+    // the event loop that runs from here on answers its Stop.
+    if share && !share_start_allowed(&paths) {
+        info!("share was removed or is ending; exiting");
+        let _ = fs::remove_file(&paths.state_file);
+        let _ = fs::remove_file(&paths.socket);
+        return Ok(());
+    }
     let daemon = Arc::new(Daemon::new(paths, ice_file, ice_token, ice_port, ice_listener.is_some(), persisted));
     tokio::spawn(accept_ipc(daemon.clone(), listener));
     if let Some(ice_listener) = ice_listener {
@@ -620,6 +653,20 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::spawn(daemon.clone().exit_on_signal());
     session::run(daemon).await;
     Ok(())
+}
+
+/// Read just the lifetime marker under daemon.lock, before any state writes.
+/// Older root records omit ending; an absent or unreadable record refuses startup.
+fn share_start_allowed(paths: &Paths) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Lifetime {
+        #[serde(default)]
+        ending: bool,
+    }
+    fs::read(paths.dir.join("share.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Lifetime>(&bytes).ok())
+        .is_some_and(|record| !record.ending)
 }
 
 /// The daemon holds the tunnel token in memory: keep other processes of the
@@ -700,13 +747,7 @@ mod tests {
     #[tokio::test]
     async fn expose_rejects_foreign_token_without_changing_the_target_or_ports() {
         let daemon = Daemon::new(
-            Paths {
-                dir: PathBuf::new(),
-                socket: PathBuf::new(),
-                state_file: PathBuf::new(),
-                log_file: PathBuf::new(),
-                lock_file: PathBuf::new(),
-            },
+            Paths::at(PathBuf::new()),
             PathBuf::new(),
             String::new(),
             0,
@@ -778,13 +819,7 @@ mod tests {
         fn new(ports: Vec<u16>) -> Self {
             let dir = std::env::temp_dir().join(format!("tunnel-daemon-test-{}", rand::random::<u64>()));
             fs::create_dir(&dir).unwrap();
-            let paths = Paths {
-                socket: dir.join("daemon.sock"),
-                state_file: dir.join("state.json"),
-                log_file: dir.join("daemon.log"),
-                lock_file: dir.join("daemon.lock"),
-                dir: dir.clone(),
-            };
+            let paths = Paths::at(dir.clone());
             let persisted = Persisted {
                 server: "wss://original.example.com".into(),
                 token: "tntun_original".into(),

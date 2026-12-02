@@ -13,9 +13,29 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   turns it off for the server; each user can turn it off for their own
   tunnels under Account. `https://<ui_host>/tunnels#<id>` opens the tunnel
   list at that tunnel, also through sign-in.
+- `tunnel share --to <id|name>` adds ports to an existing share (and changes
+  its name or access). `link`, `links`, `unshare` and `ice --share` take a
+  share's id or its unique name, and `unshare --all` removes every share.
+- `tunnel share --until-exit` stays in the foreground and unshares on Ctrl-C,
+  SIGTERM or SIGHUP; its tunnel lives for `--ttl`.
+- `tunnel status` lists every share on the machine (`shares` in `--json`).
+- `share` prints where the owner opens the preview signed in (`open_url` in
+  `--json`).
 
 ### Changed
 
+- **Plain `tunnel share` always creates a new, independent share.** It no
+  longer reuses the machine's earlier share, or renames it or changes its
+  access: use `--to`. Each share has its own daemon and folder
+  (`<state dir>/shares/<id>`). Without a target, `link`, `links` and `unshare`
+  act only when there is exactly one share, and otherwise list them.
+- `--for` no longer refuses while another share is up. `tunnel stop` stops only
+  the `expose` daemon and leaves shares alone.
+- Access links last 1 hour by default (10 minutes before), still single-use.
+- `tunnel status --json`: the top-level fields describe the `expose` daemon if
+  there is one, else the only share; with several shares and no such daemon
+  they say `stopped`, and `shares` has the details.
+- A share made by 1.0 keeps running and is listed and managed like the others.
 - The database schema moves to version 3 (a new `user_settings` table).
   Version 2 databases are upgraded at start and version 2 backups can still be
   restored; a 1.0 server cannot open an upgraded database.
