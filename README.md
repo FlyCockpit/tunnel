@@ -735,7 +735,8 @@ tunnel unshare <id>               # deletes that share's tunnel (`--all`: every 
 Each share has its own tunnel, daemon and folder, so several agents or projects
 on one machine do not affect each other. Without a target, `link`, `links` and
 `unshare` act only when the machine has exactly one share; with several they
-list them. A share can also be named by its `--name` when only one has it.
+list them (`unshare <port>` acts on the only share that has that port). A share
+can also be named by its `--name` when only one has it.
 
 `tunnel share --password` prints each preview's URL and, as `login_url` in
 `--json`, the sign-in page to hand to people (the preview URL itself answers

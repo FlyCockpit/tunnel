@@ -4,7 +4,7 @@ All notable changes to Tunnel are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.1.0 - Unreleased
+## 1.1.0 - 2026-12-02
 
 ### Added
 
@@ -16,15 +16,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `tunnel share --to <id|name>` adds ports to an existing share (and changes
   its name or access). `link`, `links`, `unshare` and `ice --share` take a
   share's id or its unique name, and `unshare --all` removes every share.
+  `ice --share` has no effect while there is an `expose` tunnel or a 1.0 share.
 - `tunnel share --until-exit` stays in the foreground and unshares on Ctrl-C,
   SIGTERM or SIGHUP; its tunnel lives for `--ttl`.
 - `tunnel status` lists every share on the machine (`shares` in `--json`).
-- Shares can survive a reboot and logout: `tunnel service install` adds a user
-  service (systemd user unit on Linux, LaunchAgent on macOS) that brings
-  background shares back and keeps one daemon per share running; `tunnel service
-  uninstall` and `status` manage it, `brew services start tunnel` runs the same,
-  and `tunnel login` offers it once on a terminal (`--service`/`--no-service`).
-  It follows an upgraded binary once no visitor stream is open. Background
+- Background shares can come back after a reboot and stay up after logout, with
+  an opt-in user service: `tunnel service install` (systemd user service on
+  Linux, where staying up after logout needs lingering; LaunchAgent on macOS,
+  which starts when you log in) or, with Homebrew, `brew services start tunnel`;
+  use only one. `tunnel service status` and `uninstall` manage the first, and
+  `tunnel login` offers it once on a terminal (`--service`/`--no-service`).
+  It keeps one daemon per share running and follows an upgraded binary once no
+  visitor stream is open. Background
   shares are recorded in `~/.local/state/tunnel/shares` (their tunnel tokens,
   never a visitor password), service or not. Without the service nothing else
   changes.
@@ -37,14 +40,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   longer reuses the machine's earlier share, or renames it or changes its
   access: use `--to`. Each share has its own daemon and folder
   (`<state dir>/shares/<id>`). Without a target, `link`, `links` and `unshare`
-  act only when there is exactly one share, and otherwise list them.
+  act only when there is exactly one share, and otherwise list them, one per
+  line; `unshare <port>` acts on the only share that has that port.
 - `--for` no longer refuses while another share is up. `tunnel stop` stops only
   the `expose` daemon and leaves shares alone.
 - Access links last 1 hour by default (10 minutes before), still single-use.
-- `tunnel status --json`: the top-level fields describe the `expose` daemon if
-  there is one, else the only share; with several shares and no such daemon
-  they say `stopped`, and `shares` has the details.
+- `tunnel status --json`: the top-level fields describe the `expose` daemon or
+  1.0 share if there is one, else the only share; with several shares and
+  neither of those they say `stopped`, and `shares` has the details.
 - A share made by 1.0 keeps running and is listed and managed like the others.
+  Until it is unshared, `expose`, `unexpose`, `stop` and `daemon` refuse its state
+  directory: use `share <port> --to <id>` and `unshare <id> [port]`.
 - The database schema moves to version 3 (a new `user_settings` table).
   Version 2 databases are upgraded at start and version 2 backups can still be
   restored; a 1.0 server cannot open an upgraded database.

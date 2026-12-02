@@ -16,7 +16,7 @@ Never include live tokens, passwords, access links or DNS provider credentials.
 
 | Version | Security fixes |
 |---|---|
-| 1.0.x | Latest patch release only |
+| 1.1.x | Latest patch release only |
 | Earlier versions | Unsupported |
 
 Upgrade to the latest supported patch release when fixes ship.

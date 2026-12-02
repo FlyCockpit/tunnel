@@ -54,8 +54,8 @@ token), `stopped` (no daemon and no tunnel).
 `name`, `kind` (`background`, `foreground` for `--until-exit`, or `for`),
 `state`, `connected`, `mode` (plus `username` and each port's `login_url` in
 password mode), `expires_at`, `never_expires`, `ports`, `target` and
-`last_error`. The top-level fields describe the `expose` daemon if it runs or
-has saved state, else the share if there is exactly one, else say `stopped`.
+`last_error`. The top-level fields describe the `expose` daemon or
+1.0 share if it runs or has saved state, else the share if there is exactly one, else say `stopped`.
 `status` restarts a background share's daemon that died, never a foreground one.
 
 ## Logged-in machines
@@ -78,7 +78,7 @@ tunnel links [ID|NAME]                                   # a share's links (ids,
 tunnel unlink <LINK ID> [--share ID|NAME]                # revoke one link and the visits it allowed
 tunnel unshare [ID|NAME] [PORT …]                        # delete a share (or stop sharing just those ports)
 tunnel unshare --all                                     # delete every share
-tunnel ice --share <ID|NAME>                             # a share's ICE config (default: the expose daemon, else the only share)
+tunnel ice --share <ID|NAME>                             # a share's ICE config (an expose tunnel or a 1.0 share wins; else the named or only share)
 tunnel logout
 ```
 
