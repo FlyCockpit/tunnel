@@ -49,6 +49,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/api/invite/accept", post(invite_accept))
         .route("/ui/api/cli", get(cli_info))
         .route("/ui/api/account/password", post(change_password))
+        .route("/ui/api/account/settings", post(super::settings::update))
         .route("/ui/api/account/totp/setup", post(totp_setup))
         .route("/ui/api/account/totp/enable", post(totp_enable))
         .route("/ui/api/account/totp/disable", post(totp_disable))
@@ -209,6 +210,8 @@ async fn session(State(state): State<Arc<AppState>>, ctx: Ctx) -> ApiResult<Json
                 "traffic": state.traffic.view(&state.db, &s.user.id).await?,
                 "usage": usage_json(&state, &s.user.id).await?,
                 "email_pending": email::pending(&state, &s.user.id).await?,
+                "gate_owner_link": s.user.gate_owner_link,
+                "gate_owner_link_available": state.config.gate_owner_link && state.config.ui_host.is_some(),
             })
         }
         Some((_, s)) => {
@@ -1464,6 +1467,7 @@ async fn status(State(state): State<Arc<AppState>>, _a: AdminSigned) -> ApiResul
         "password_checks_running": password::slots_in_use(),
         "counts": { "tunnels": tunnels, "tombstones": tombstones, "access_links": links, "gate_sessions": sessions },
         "webrtc": cfg.webrtc.enabled,
+        "gate_owner_link": cfg.gate_owner_link,
         "limits": {
             "max_tunnels_per_client": limits.max_tunnels_per_client,
             "member_max_tunnels": limits.member_max_tunnels,

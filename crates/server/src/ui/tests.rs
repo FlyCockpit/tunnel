@@ -1905,6 +1905,66 @@ async fn schema_requires_the_admin_token_and_distinguishes_invalid_tokens() {
     assert_eq!(bearer(&state, "GET", "/v1/openapi.json", ADMIN_CREDENTIAL, None).await.status, StatusCode::OK);
 }
 
+#[tokio::test]
+async fn account_gate_owner_link_setting_is_private_and_requires_session_and_csrf() {
+    let state = state();
+    let mut owner = owner(&state).await;
+    let mut ann = member(&state, &mut owner, "ann", 2).await;
+    let mut bob = member(&state, &mut owner, "bob", 3).await;
+    let token = approve_machine(&state, &mut ann, "laptop").await;
+    let r = bearer(&state, "POST", "/v1/tunnels", &token, Some(json!({ "ttl_s": 3600 }))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let tunnel_id = r.body["id"].as_str().unwrap();
+    let cached_flag = || async {
+        match &*state.tunnel(tunnel_id).await.unwrap() {
+            crate::db::TunnelLookup::Live(row) => row.gate_owner_link,
+            _ => panic!("expected tunnel"),
+        }
+    };
+    assert!(cached_flag().await);
+    let session = ann.call(&state, "GET", "/ui/api/session", None).await;
+    assert_eq!(session.body["gate_owner_link"], true);
+    assert_eq!(session.body["gate_owner_link_available"], true);
+    let endpoint = "/ui/api/account/settings";
+    let setting = Some(json!({ "gate_owner_link": false }));
+    let mut signed_out = Browser::new(4);
+    assert_eq!(signed_out.call(&state, "POST", endpoint, setting.clone()).await.status, StatusCode::UNAUTHORIZED);
+    let mut wrong_csrf = ann.clone();
+    wrong_csrf.csrf = Some("wrong".into());
+    assert_eq!(wrong_csrf.call(&state, "POST", endpoint, setting.clone()).await.status, StatusCode::FORBIDDEN);
+    let mut req = ann
+        .request("POST", endpoint, setting.clone())
+        .body(axum::body::Body::from(setting.clone().unwrap().to_string()))
+        .unwrap();
+    req.headers_mut().remove(super::CSRF_HEADER);
+    assert_eq!(send(&state, req, 2).await.status, StatusCode::FORBIDDEN);
+    assert!(cached_flag().await);
+    for enabled in [false, true] {
+        let r = ann.call(&state, "POST", endpoint, Some(json!({ "gate_owner_link": enabled }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["gate_owner_link"], enabled);
+        assert_eq!(cached_flag().await, enabled, "cached entries are invalidated immediately");
+        assert_eq!(ann.call(&state, "GET", "/ui/api/session", None).await.body["gate_owner_link"], enabled);
+        assert_eq!(bob.call(&state, "GET", "/ui/api/session", None).await.body["gate_owner_link"], true);
+    }
+    let audit = owner.call(&state, "GET", "/ui/api/audit", None).await;
+    assert_eq!(
+        audit.body["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "account_settings_changed").count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn account_gate_owner_link_reports_global_switch() {
+    let state = state_with(|cfg| cfg.gate_owner_link = false);
+    let mut owner = owner(&state).await;
+    let r = owner.call(&state, "GET", "/ui/api/session", None).await;
+    assert_eq!(r.body["gate_owner_link"], true, "preference is independent of availability");
+    assert_eq!(r.body["gate_owner_link_available"], false);
+    let r = owner.call(&state, "GET", "/ui/api/status", None).await;
+    assert_eq!(r.body["gate_owner_link"], false);
+}
+
 #[path = "message_tests.rs"]
 mod message_tests;
 

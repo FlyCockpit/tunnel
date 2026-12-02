@@ -340,6 +340,11 @@ impl AppState {
         Ok(found)
     }
 
+    /// Account preferences are part of the cached tunnel lookup.
+    pub fn invalidate_tunnels(&self) {
+        self.tunnel_cache.clear();
+    }
+
     pub fn invalidate_tunnel(&self, id: &str) {
         self.tunnel_cache.remove(id);
         if let Some(relay) = self.turn.get() {

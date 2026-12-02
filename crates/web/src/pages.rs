@@ -177,6 +177,12 @@ fn open_buttons(t: &Tunnel, error: RwSignal<Option<String>>) -> AnyView {
         .into_any()
 }
 
+/// Sign-in renders at the requested URL, keeping this fragment through both steps.
+fn tunnel_fragment(hash: &str) -> Option<&str> {
+    let id = hash.strip_prefix('#')?;
+    (id.len() == 10 && id.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))).then_some(id)
+}
+
 #[component]
 fn Tunnels(admin: bool) -> impl IntoView {
     let all = RwSignal::new(false);
@@ -185,6 +191,11 @@ fn Tunnels(admin: bool) -> impl IntoView {
     let busy = RwSignal::new(false);
     let open = RwSignal::new(None::<String>);
     let focus_after = RwSignal::new(None::<String>);
+    let deep_link = RwSignal::new(
+        web_sys::window()
+            .and_then(|w| w.location().hash().ok())
+            .and_then(|hash| tunnel_fragment(&hash).map(str::to_string)),
+    );
     let load = move || {
         if busy.is_disposed() {
             return;
@@ -193,6 +204,12 @@ fn Tunnels(admin: bool) -> impl IntoView {
         run(error, busy, async move {
             let v = api::get(path).await?;
             let list: Vec<Tunnel> = serde_json::from_value(v["tunnels"].clone()).unwrap_or_default();
+            if let Some(id) = deep_link.try_get_untracked().flatten() {
+                deep_link.set(None);
+                if list.iter().any(|t| t.id == id) {
+                    focus_later(busy, format!("tunnel-{id}"));
+                }
+            }
             tunnels.set(Some(list));
             if let Some(id) = focus_after.try_get_untracked().flatten() {
                 focus_after.set(None);
@@ -317,7 +334,7 @@ fn Tunnels(admin: bool) -> impl IntoView {
                                     let delete_label = format!("Delete {name}");
                                     let delete_question = format!("Delete {name}? Its links stop working.");
                                     view! {
-                                        <tr>
+                                        <tr id=format!("tunnel-{}", t.id) class="tunnel-row" tabindex="-1">
                                             <td class="cell-main">
                                                 {move || if is_editing() {
                                                     view! {
@@ -1493,6 +1510,7 @@ fn Status() -> impl IntoView {
                         <tr><th>"Previews"</th><td>{move || format!("*.{}", field(&["hosts", "preview_zone"])())}</td></tr>
                         <tr><th>"Certificate until"</th><td>{move || status.get().and_then(|s| s["certificate_not_after"].as_i64()).map(when).unwrap_or_else(|| "—".into())}</td></tr>
                         <tr><th>"WebRTC relay"</th><td>{field(&["webrtc"])}</td></tr>
+                        <tr><th>"Access required owner link"</th><td>{field(&["gate_owner_link"])}</td></tr>
                     </table>
                 </div>
                 <div class="card stack">
@@ -1539,6 +1557,21 @@ mod tests {
     use super::*;
 
     use crate::ui::source_body as body;
+
+    #[test]
+    fn tunnel_deep_links_accept_only_tunnel_ids_and_survive_sign_in() {
+        assert_eq!(tunnel_fragment("#abcdefghij"), Some("abcdefghij"));
+        assert_eq!(tunnel_fragment("#234567abcd"), Some("234567abcd"));
+        for hash in ["", "abcdefghij", "#ABCDEFGHIJ", "#abcdefghij/", "#abcdefghi0", "#%61bcdefghij"] {
+            assert_eq!(tunnel_fragment(hash), None, "{hash}");
+        }
+        let sign_in = crate::ui::source_body(include_str!("auth.rs"), "SignIn");
+        assert!(sign_in.contains("session_changed().await"));
+        assert!(!sign_in.contains("navigate("), "sign-in retains the path and fragment");
+        let tunnels = crate::ui::source_body(source(), "Tunnels");
+        assert!(tunnels.contains("list.iter().any(|t| t.id == id)"));
+        assert!(tunnels.contains(r#"<tr id=format!("tunnel-{}", t.id)"#));
+    }
 
     /// Every page names itself with one real h1 (the 404 included), and no
     /// element stands in for a heading through an ARIA role.

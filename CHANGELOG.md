@@ -4,6 +4,22 @@ All notable changes to Tunnel are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.1.0 - Unreleased
+
+### Added
+
+- The "Access required" page offers the owner a link to their tunnels in the
+  web UI, without naming anyone. `gate_owner_link = false` in `config.toml`
+  turns it off for the server; each user can turn it off for their own
+  tunnels under Account. `https://<ui_host>/tunnels#<id>` opens the tunnel
+  list at that tunnel, also through sign-in.
+
+### Changed
+
+- The database schema moves to version 3 (a new `user_settings` table).
+  Version 2 databases are upgraded at start and version 2 backups can still be
+  restored; a 1.0 server cannot open an upgraded database.
+
 ## 1.0.0 - 2026-12-01
 
 ### Added

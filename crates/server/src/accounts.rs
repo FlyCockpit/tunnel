@@ -24,6 +24,9 @@ pub struct User {
     /// As set; the API shows them with what they resolve to (`limits.rs`).
     #[serde(skip)]
     pub limits: Settings,
+    /// Their tunnels' Access required page may show the owner path.
+    #[serde(skip)]
+    pub gate_owner_link: bool,
 }
 
 /// A user with the secrets needed to sign them in.
@@ -279,9 +282,10 @@ pub struct LinkSummary {
 
 const USER_COLUMNS: &str = "u.id, u.username, u.role, u.disabled_at IS NOT NULL, u.can_public, \
      u.totp_secret_sealed IS NOT NULL, u.created_at, u.limit_tunnels, u.limit_clients, u.limit_tunnel_ttl_s, \
-     u.limit_traffic_bytes, u.email";
+     u.limit_traffic_bytes, u.email, \
+     COALESCE((SELECT gate_owner_link FROM user_settings WHERE user_id = u.id), 1)";
 /// Columns `user_from_row` reads; queries add theirs after these.
-const USER_COLS: usize = 12;
+const USER_COLS: usize = 13;
 
 fn user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -299,6 +303,7 @@ fn user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
             traffic_bytes: Setting::from_column(r.get(10)?),
         },
         email: r.get(11)?,
+        gate_owner_link: r.get(12)?,
     })
 }
 
@@ -330,6 +335,31 @@ pub const PENDING_TTL_S: i64 = 5 * 60;
 const TOUCH_EVERY_S: i64 = 60;
 
 impl Db {
+    /// Let the user's tunnels show the owner path, or not. `false` if
+    /// `session` is no longer theirs, with the same credentials.
+    pub async fn set_gate_owner_link(
+        &self,
+        user_id: String,
+        enabled: bool,
+        session: String,
+        epoch: i64,
+    ) -> anyhow::Result<bool> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !authorized(&tx, &user_id, Some(epoch), &session)? {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO user_settings (user_id, gate_owner_link) VALUES (?1, ?2)
+                 ON CONFLICT(user_id) DO UPDATE SET gate_owner_link = excluded.gate_owner_link",
+                params![user_id, enabled],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     // ------------------------------------------------------------------ users
 
     pub async fn owner_exists(&self) -> anyhow::Result<bool> {

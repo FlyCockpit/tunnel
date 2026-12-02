@@ -568,7 +568,10 @@ keeps the current database as `tunnel.db.before-restore-<time>`, swaps the copy 
 and starts the service again. The server
 and `restore` accept only databases with the schema this build creates (its
 version and every table, column and index), so a database made or left by
-another build is refused rather than misread.
+another build is refused rather than misread. The one exception is a
+database of 1.0 (schema 2): the server adds the new table at its next start,
+and `restore` accepts such a backup unchanged. A 1.0 server cannot open the
+database afterwards, so keep a backup if you may go back.
 
 Backups taken before the password- and recovery-code-sealing upgrades still
 contain unwrapped password hashes or plain recovery-code hashes, as do pre-upgrade
@@ -600,6 +603,11 @@ otherwise get HTTP 403 `public_not_allowed` when creating a public tunnel or
 switching one to public (link and password mode stay available).
 
 - **Link** (default): visitors need an access link to establish a gate session.
+  With the web UI on, the "Access required" page of a tunnel made by a user's
+  machine also offers "Is this your tunnel? Open it from your tunnels page",
+  a plain link to the UI that grants nothing by itself and names no one. Each
+  user can turn it off for their tunnels (Account, "Access required page");
+  `gate_owner_link = false` in `config.toml` turns it off for the server.
 - **Password**: visitors sign in with the configured username and password;
   access links also work. An expired or consumed link shows the login page.
   Only page loads (`Sec-Fetch-Dest: document`, `iframe` or `frame`; without

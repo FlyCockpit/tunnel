@@ -14,14 +14,16 @@ use crate::role::Role;
 use crate::tokens::now;
 
 /// Moved on whenever the schema does, so that an older build refuses the
-/// database rather than misreading it (2: sign-in reset links).
-pub const SCHEMA_VERSION: i32 = 2;
+/// database rather than misreading it (2: sign-in reset links, 3: user settings).
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// `expires_at` of a tunnel that never expires (9999-12-31T23:59:59Z): every
 /// expiry check (`expires_at > now`, the sweep) keeps working unchanged.
 pub const NEVER_EXPIRES: i64 = 253_402_300_799;
 
-const SCHEMA: &str = r#"
+/// Version 2 (1.0), then what each later version adds.
+const SCHEMAS: &[&str] = &[
+    r#"
 CREATE TABLE tunnels (
     id           TEXT PRIMARY KEY,
     token_hash   TEXT NOT NULL UNIQUE,
@@ -258,7 +260,14 @@ CREATE TABLE client_enrollments (
     expires_at INTEGER NOT NULL,
     used_at    INTEGER
 );
-"#;
+"#,
+    r#"
+CREATE TABLE user_settings (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    gate_owner_link INTEGER NOT NULL DEFAULT 1
+);
+"#,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -344,6 +353,8 @@ pub struct TunnelRow {
     pub client_id: Option<String>,
     /// The user whose machine created it (`None` for services and the admin token).
     pub user_id: Option<String>,
+    /// Owner path preference, filled only by the bounded, cached edge lookup.
+    pub gate_owner_link: bool,
     /// Flushed traffic (see `traffic`); add the unflushed part for a current figure.
     pub bytes_in: i64,
     pub bytes_out: i64,
@@ -640,9 +651,12 @@ fn schema_shape(c: &Connection) -> rusqlite::Result<Vec<(String, String, String)
 /// The database has exactly the schema this build creates. The version alone
 /// would let a build open a database made (or left un-upgraded) by another
 /// build with the same version, and read its rows with other meanings.
-pub(crate) fn check_schema(c: &Connection) -> anyhow::Result<()> {
+pub(crate) fn check_schema(c: &Connection, version: i32) -> anyhow::Result<()> {
     let fresh = Connection::open_in_memory()?;
-    fresh.execute_batch(SCHEMA)?;
+    anyhow::ensure!((2..=SCHEMA_VERSION).contains(&version), "unsupported schema version {version}");
+    for sql in &SCHEMAS[..(version - 1) as usize] {
+        fresh.execute_batch(sql)?;
+    }
     let (want, got) = (schema_shape(&fresh)?, schema_shape(c)?);
     if want == got {
         return Ok(());
@@ -656,6 +670,30 @@ pub(crate) fn check_schema(c: &Connection) -> anyhow::Result<()> {
          restore a backup made by this build, or upgrade the database as the release notes say",
         differ.join(", ")
     )
+}
+
+/// Create the schema, or upgrade a version 2 database, in the caller's transaction.
+fn prepare(c: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
+    let objects: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    if objects == 0 {
+        for sql in SCHEMAS {
+            c.execute_batch(sql)?;
+        }
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else {
+        let version: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        anyhow::ensure!(
+            matches!(version, 2 | SCHEMA_VERSION),
+            "unsupported database schema version {version}; this build needs schema version {SCHEMA_VERSION}"
+        );
+        check_schema(c, version)?;
+        if version == 2 {
+            c.execute_batch(SCHEMAS[1])?;
+            c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        check_schema(c, SCHEMA_VERSION)?;
+    }
+    Ok(())
 }
 
 /// SQLite (bundled with URI support) reads a name starting with `file:` as a
@@ -760,18 +798,7 @@ impl Db {
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let objects: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
-        if objects == 0 {
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else {
-            let version: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            anyhow::ensure!(
-                version == SCHEMA_VERSION,
-                "unsupported database schema version {version}; this build needs schema version {SCHEMA_VERSION}"
-            );
-            check_schema(&tx)?;
-        }
+        prepare(&tx)?;
         tx.commit()?;
         let defaults = crate::limits::Defaults::new(&crate::config::Limits::default());
         Ok(Self { conn: Arc::new(Mutex::new(conn)), defaults: Arc::new(std::sync::RwLock::new(defaults)) })
@@ -930,6 +957,7 @@ impl Db {
                 access: t.access,
                 client_id: t.client_id,
                 user_id,
+                gate_owner_link: false,
                 bytes_in: 0,
                 bytes_out: 0,
             }))
@@ -947,8 +975,20 @@ impl Db {
     /// Live row (possibly expired; callers check `is_expired()`), tombstone, or neither.
     pub async fn lookup_tunnel(&self, id: String) -> anyhow::Result<TunnelLookup> {
         self.call(move |c| {
-            let row =
-                c.query_row(&format!("{TUNNEL_SELECT} WHERE id = ?1"), params![id], tunnel_from_row).optional()?;
+            // One indexed read inside the visitor lookup budget; no owner names are loaded.
+            let sql = format!(
+                "SELECT t.*, EXISTS(SELECT 1 FROM clients c
+                    LEFT JOIN user_settings s ON s.user_id = c.user_id
+                    WHERE c.id = t.client_id AND COALESCE(s.gate_owner_link, 1) != 0)
+                 FROM ({TUNNEL_SELECT} WHERE id = ?1) t"
+            );
+            let row = c
+                .query_row(&sql, params![id], |r| {
+                    let mut row = tunnel_from_row(r)?;
+                    row.gate_owner_link = r.get(TUNNEL_COLUMNS)?;
+                    Ok(row)
+                })
+                .optional()?;
             if let Some(row) = row {
                 return Ok(TunnelLookup::Live(row));
             }
@@ -1919,6 +1959,7 @@ pub(crate) fn tunnel_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelR
         bytes_in: r.get(13)?,
         bytes_out: r.get(14)?,
         user_id: r.get(15)?,
+        gate_owner_link: false,
         name: r.get(16)?,
     })
 }

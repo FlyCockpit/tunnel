@@ -103,7 +103,7 @@ fn page(status: StatusCode, title: &str, message: &str, retry_after: Option<u32>
     let html = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta name="color-scheme" content="light dark">{refresh}<title>{title}</title>{icon}
-<style>{PALETTE}{SCALE}body{{margin:0;min-height:100vh;display:grid;place-items:center;font:1rem/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg)}}main{{max-width:30rem;padding:1.5rem;text-align:center}}h1{{margin:0 0 .5rem;font-size:1.25rem}}p{{margin:0;color:var(--muted)}}</style></head>
+<style>{PALETTE}{SCALE}body{{margin:0;min-height:100vh;display:grid;place-items:center;font:1rem/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg)}}main{{max-width:30rem;padding:1.5rem;text-align:center}}h1{{margin:0 0 .5rem;font-size:1.25rem}}p{{margin:0;color:var(--muted)}}p+p{{margin-top:.75rem}}a{{color:inherit}}</style></head>
 <body><main><h1>{title}</h1><p>{message}</p></main></body></html>
 "#,
         icon = ICON_LINKS.as_str(),
@@ -206,12 +206,19 @@ pub fn not_found() -> Response<Body> {
 
 /// A preview opened without access (no session for it): where to get some.
 pub fn unauthorized() -> Response<Body> {
-    page(
-        StatusCode::UNAUTHORIZED,
-        "Access required",
-        "Open this preview from the link you were given. No link? Ask whoever shared the preview for one.",
-        None,
-    )
+    unauthorized_with_owner(None)
+}
+
+pub fn unauthorized_with_owner(owner_url: Option<&str>) -> Response<Body> {
+    let mut message =
+        "Open this preview from the link you were given. No link? Ask whoever shared the preview for one.".to_string();
+    if let Some(url) = owner_url {
+        message.push_str(&format!(
+            r#"</p><p>Is this your tunnel? <a href="{}" target="_blank" rel="noopener noreferrer">Open it from your tunnels page</a>."#,
+            escape(url),
+        ));
+    }
+    page(StatusCode::UNAUTHORIZED, "Access required", &message, None)
 }
 
 /// An access link that did not redeem. Deliberately generic: never says

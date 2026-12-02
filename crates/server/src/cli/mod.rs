@@ -412,13 +412,13 @@ fn check_backup(path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("opening {}", path.display()))?;
     let version: i32 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).context("reading backup schema version")?;
     anyhow::ensure!(
-        version == crate::db::SCHEMA_VERSION,
+        matches!(version, 2 | crate::db::SCHEMA_VERSION),
         "unsupported backup schema version {version}; this build needs schema version {}",
         crate::db::SCHEMA_VERSION
     );
     let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).context("integrity check")?;
     anyhow::ensure!(integrity == "ok", "{} failed the integrity check: {integrity}", path.display());
-    crate::db::check_schema(&c).with_context(|| format!("checking {}", path.display()))?;
+    crate::db::check_schema(&c, version).with_context(|| format!("checking {}", path.display()))?;
     for table in REQUIRED_TABLES {
         let n: i64 =
             c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| {
@@ -1390,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_requires_current_schema_version() {
+    fn restore_requires_supported_schema_version() {
         let dir = test_dir("schema");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("backup.db");
@@ -1398,7 +1398,7 @@ mod tests {
         for table in REQUIRED_TABLES {
             db.execute_batch(&format!("CREATE TABLE {table} (id INTEGER)")).unwrap();
         }
-        for version in [0, crate::db::SCHEMA_VERSION + 1] {
+        for version in [0, 1, crate::db::SCHEMA_VERSION + 1] {
             db.pragma_update(None, "user_version", version).unwrap();
             assert_eq!(
                 check_backup(&path).unwrap_err().to_string(),
@@ -1412,6 +1412,34 @@ mod tests {
         // The right version but not this build's schema.
         let err = format!("{:#}", check_backup(&path).unwrap_err());
         assert!(err.contains("schema differs from this build's"), "{err}");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_accepts_version_two_without_changing_backup() {
+        let dir = test_dir("restore-v2");
+        let cfg = password_config(&dir);
+        let db = Db::open(&cfg.db_path()).unwrap();
+        db.call(|c| {
+            c.execute_batch("DROP TABLE user_settings; PRAGMA user_version = 2")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let backup = dir.join("backup.db");
+        db.backup_to(backup.clone()).await.unwrap();
+        let before = std::fs::read(&backup).unwrap();
+        check_backup(&backup).unwrap();
+        check_password_backup(&cfg, Path::new("config.toml"), &backup).unwrap();
+        let restored = dir.join("restored.db");
+        restore_backup_file(&backup, &restored).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), before);
+        let c = rusqlite::Connection::open(&restored).unwrap();
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 2);
+        drop(c);
+        drop(Db::open(&restored).unwrap());
+        assert_eq!(std::fs::read(&backup).unwrap(), before);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

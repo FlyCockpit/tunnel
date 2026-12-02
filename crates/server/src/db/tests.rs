@@ -987,7 +987,8 @@ fn fresh_schema_is_versioned_and_reopens() {
     {
         let conn = db.conn.lock().unwrap();
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version, 3);
+        check_schema(&conn, SCHEMA_VERSION).unwrap();
         for table in ["gate_grant_links", "gate_grant_logins"] {
             let required: bool = conn
                 .query_row(
@@ -1053,7 +1054,7 @@ fn refuses_a_database_with_another_schema_version_and_adds_nothing() {
         q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
     let before = schema(&Connection::open(&path).unwrap());
-    for version in [0, SCHEMA_VERSION + 1] {
+    for version in [0, 1, SCHEMA_VERSION + 1] {
         Connection::open(&path).unwrap().pragma_update(None, "user_version", version).unwrap();
         let err = Db::open(&path).err().expect("refused").to_string();
         assert_eq!(
@@ -1456,4 +1457,60 @@ async fn a_recovery_code_is_used_once_by_concurrent_servers() {
     .await;
     assert_eq!(results.into_iter().map(Result::unwrap).filter(|used| *used).count(), 1);
     assert_eq!(db.recovery_codes_left("u1".into()).await.unwrap(), 0);
+}
+
+#[test]
+fn version_two_upgrade_preserves_rows_and_refuses_wrong_shapes() {
+    let dir = std::env::temp_dir().join(format!("tunnel-migration-{}", crate::tokens::random_tunnel_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v2.db");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(SCHEMAS[0]).unwrap();
+    c.pragma_update(None, "user_version", 2).unwrap();
+    c.execute_batch(
+        "INSERT INTO users (id, username, password_hash, role, created_at)
+         VALUES ('u1', 'ann', '!', 'member', 1);
+         INSERT INTO clients (id, name, user_id, created_at) VALUES ('cl1', 'machine', 'u1', 2);
+         INSERT INTO tunnels (id, token_hash, max_ports, host_header, inject_ice, created_at, expires_at, client_id)
+         VALUES ('abcdefghij', 'fixture-hash', 1, 'rewrite', 0, 3, 253402300799, 'cl1');
+         INSERT INTO access_links (id, tunnel_id, token_hash, single_use, session_ttl_s, created_at, expires_at)
+         VALUES ('al_fixture', 'abcdefghij', 'link-fixture-hash', 0, 3600, 4, 253402300799);",
+    )
+    .unwrap();
+    let before = schema_shape(&c).unwrap();
+    c.execute_batch("CREATE TABLE unexpected (id TEXT)").unwrap();
+    let wrong = schema_shape(&c).unwrap();
+    drop(c);
+    let err = Db::open(&path).err().expect("wrong v2 shape refused").to_string();
+    assert!(err.contains("schema differs"), "{err}");
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(schema_shape(&c).unwrap(), wrong);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 2);
+    c.execute_batch("DROP TABLE unexpected").unwrap();
+    assert_eq!(schema_shape(&c).unwrap(), before);
+    drop(c);
+    // An upgrade that does not commit leaves version 2 as it was.
+    let mut c = Connection::open(&path).unwrap();
+    let tx = c.transaction().unwrap();
+    prepare(&tx).unwrap();
+    check_schema(&tx, SCHEMA_VERSION).unwrap();
+    drop(tx);
+    assert_eq!(schema_shape(&c).unwrap(), before);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 2);
+    drop(c);
+    let db = Db::open(&path).unwrap();
+    let c = db.conn.lock().unwrap();
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 3);
+    check_schema(&c, SCHEMA_VERSION).unwrap();
+    for table in ["users", "clients", "tunnels", "access_links"] {
+        assert_eq!(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+    assert_eq!(
+        c.query_row("SELECT username FROM users WHERE id = 'u1'", [], |r| r.get::<_, String>(0)).unwrap(),
+        "ann"
+    );
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM user_settings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    drop(c);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

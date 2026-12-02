@@ -154,7 +154,10 @@ async fn route(state: &Arc<AppState>, peer: SocketAddr, label: &str, req: Reques
                 // Not a page load, so no redirect: say where a person signs in.
                 return pages::password_required(&gatehost::login_url(&state.config.preview_zone, label, "/"), json);
             }
-            return pages::unauthorized();
+            let owner_url = (state.config.gate_owner_link && tunnel.gate_owner_link)
+                .then(|| state.config.ui_host.as_ref().map(|host| format!("https://{host}/tunnels#{id}")))
+                .flatten();
+            return pages::unauthorized_with_owner(owner_url.as_deref());
         }
     };
 
@@ -576,3 +579,6 @@ mod tests {
         assert!(preflight_only(with_body).is_none());
     }
 }
+
+#[cfg(test)]
+mod owner_link_tests;

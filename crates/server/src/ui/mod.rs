@@ -18,6 +18,7 @@ pub mod assets;
 mod checks;
 mod email;
 mod handlers;
+mod settings;
 
 pub mod totp;
 

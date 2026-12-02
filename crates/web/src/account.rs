@@ -162,6 +162,7 @@ pub fn Account() -> impl IntoView {
                     <p class="muted small">"Counts what your tunnels relay in both directions (request and response bodies, WebSocket messages)."</p>
                 </div>
             })}
+            <GateOwnerLinkCard />
             <Show when=move || c.session.get().is_some_and(|s| s.server.mail)><AddressCard /></Show>
             <div class="grid2">
                 <form class="card stack" on:submit=change_password>
@@ -271,6 +272,49 @@ pub fn Account() -> impl IntoView {
                     </tbody>
                 </table>
             </div>
+        </div>
+    }
+}
+
+#[component]
+fn GateOwnerLinkCard() -> impl IntoView {
+    let c = ctx();
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let available = move || c.session.get().is_some_and(|s| s.gate_owner_link_available);
+    // Kept after saving: a session answer sent before it must not undo it here.
+    let chosen = RwSignal::new(None::<bool>);
+    let enabled = move || chosen.get().unwrap_or_else(|| c.session.get().is_some_and(|s| s.gate_owner_link));
+    let change = move |ev| {
+        let enabled = event_target_checked(&ev);
+        let before = chosen.get_untracked();
+        chosen.set(Some(enabled));
+        run(error, busy, async move {
+            let result = api::post("/ui/api/account/settings", &json!({ "gate_owner_link": enabled })).await;
+            if result.is_err() {
+                chosen.set(before);
+            }
+            result?;
+            c.session.update(|s| {
+                if let Some(s) = s {
+                    s.gate_owner_link = enabled;
+                }
+            });
+            Ok(())
+        });
+    };
+    view! {
+        <div class="card stack">
+            <h2>"Access required page"</h2>
+            <ErrorBox error=error />
+            <label class="check">
+                <input type="checkbox" prop:checked=enabled disabled=move || busy.get() || !available()
+                    on:change=change />
+                "Offer visitors who lack access a link to this web UI, so you can open your own tunnels."
+            </label>
+            <Show when=move || !available()>
+                <p class="muted small">"The server admin has turned this off."</p>
+            </Show>
         </div>
     }
 }

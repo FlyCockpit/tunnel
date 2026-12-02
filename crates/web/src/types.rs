@@ -113,6 +113,10 @@ pub struct Server {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct SessionInfo {
+    #[serde(default)]
+    pub gate_owner_link: bool,
+    #[serde(default)]
+    pub gate_owner_link_available: bool,
     pub user: Option<User>,
     #[serde(default)]
     pub pending: bool,
