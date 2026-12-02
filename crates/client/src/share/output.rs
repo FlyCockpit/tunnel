@@ -1,4 +1,4 @@
-use crate::ipc::{Answer, Report, Request, Response, Status, ask, host_for};
+use crate::ipc::{Answer, Report, Request, Response, Status, host_for};
 use crate::login::Api;
 use crate::paths::{Paths, terminal_text};
 use anyhow::bail;
@@ -75,6 +75,7 @@ pub(super) struct Plan {
 }
 
 /// Expose the ports, mint links, print. `Ok(Err(code))`: the tunnel is gone (already reported).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn expose_and_show(
     paths: &Paths,
     api: &Api<'_>,
@@ -82,6 +83,7 @@ pub(super) async fn expose_and_show(
     out: &Output,
     foreground: Option<&Foreground>,
     report: Report,
+    reservation: Option<&crate::registry::Reservation>,
 ) -> anyhow::Result<Result<ShareOutput, i32>> {
     let Plan { ports, token, server, target, tunnel_id, mode, expires_at, limited, name } = plan;
     if limited {
@@ -91,13 +93,20 @@ pub(super) async fn expose_and_show(
         );
     }
     let req = Request::Expose { ports: ports.clone(), token: Some(token), server: Some(server), target };
-    let status = match ask(paths, req, true, report).await? {
+    if reservation.is_none()
+        && super::registry::load_shared(paths).is_some_and(|s| s.kind == super::registry::Kind::Background)
+    {
+        // A short timeout always leaves the existing detached fallback available.
+        let root = Paths::resolve()?;
+        let _ = crate::service::request_start(&root, &tunnel_id).await;
+    }
+    let status = match crate::ipc::ask_reserved(paths, req, true, report, reservation).await? {
         Answer::Response(Response::Status { status }) => status,
         Answer::Response(_) => bail!("unexpected daemon response"),
         Answer::Exit(code) => return Ok(Err(code)),
         Answer::Stopped => bail!("the daemon did not start"),
     };
-    let status = match wait_connected(paths, status, &ports, report).await {
+    let status = match wait_connected(paths, status, &ports, report, reservation).await {
         Ok(status) => status,
         Err(code) => return Ok(Err(code)),
     };
@@ -254,12 +263,13 @@ pub(super) async fn wait_connected(
     mut status: Status,
     ports: &[u16],
     report: Report,
+    reservation: Option<&crate::registry::Reservation>,
 ) -> Result<Status, i32> {
     let deadline = Instant::now() + CONNECT_WAIT;
     let all = |s: &Status| ports.iter().all(|port| s.ports.iter().any(|p| p.port == *port && p.connected));
     while !all(&status) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        match ask(paths, Request::Status, false, report).await {
+        match crate::ipc::ask_reserved(paths, Request::Status, false, report, reservation).await {
             Ok(Answer::Response(Response::Status { status: s })) => status = s,
             Ok(Answer::Exit(code)) => return Err(code),
             _ => break,

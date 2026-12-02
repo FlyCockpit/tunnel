@@ -16,15 +16,15 @@ fn entry(id: &str, name: Option<&str>, ended: bool) -> Entry {
     }
 }
 
-#[test]
-fn stale_share_save_preserves_deletion_marker() {
+#[tokio::test]
+async fn stale_share_save_preserves_deletion_marker() {
     let paths = Paths::at(std::env::temp_dir().join(format!("tnsave-{}", rand::random::<u32>())));
     crate::paths::ensure_private_dir(&paths.dir).unwrap();
     let mut stale = entry("abcdefghij", None, false).record;
-    save_shared(&paths, &stale).unwrap();
-    mark_ending(&paths, &stale.tunnel_id).unwrap();
+    save_shared(&paths, &stale).await.unwrap();
+    mark_ending(&paths, &stale.tunnel_id).await.unwrap();
     stale.name = Some("updated by --to".into());
-    save_shared(&paths, &stale).unwrap();
+    save_shared(&paths, &stale).await.unwrap();
     let saved = load_shared(&paths).unwrap();
     assert!(saved.ending);
     assert_eq!(saved.name, stale.name);
@@ -61,8 +61,8 @@ fn numeric_ids_win_before_ports_and_numeric_names() {
     assert!(parse_args(&entries, &["0".into()]).unwrap().1.is_empty());
 }
 
-#[test]
-fn records_list_skip_junk_prune_and_read_legacy() {
+#[tokio::test]
+async fn records_list_skip_junk_prune_and_read_legacy() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = Paths::at(std::env::temp_dir().join(format!("tnreg-{}", rand::random::<u32>())));
     crate::paths::ensure_private_dir(&root.dir).unwrap();
@@ -70,7 +70,7 @@ fn records_list_skip_junk_prune_and_read_legacy() {
     crate::paths::ensure_private_dir(&shares).unwrap();
     let paths = create_paths(&root, "abcdefghij").unwrap();
     let mut record = entry("abcdefghij", Some("demo"), false).record;
-    save_shared(&paths, &record).unwrap();
+    save_shared(&paths, &record).await.unwrap();
     assert_eq!(std::fs::metadata(shared_path(&paths)).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::metadata(&paths.dir).unwrap().permissions().mode() & 0o777, 0o700);
     std::fs::write(shares.join("junk"), "bad").unwrap();
@@ -83,12 +83,12 @@ fn records_list_skip_junk_prune_and_read_legacy() {
     assert_eq!(found.len(), 2);
     assert!(found.iter().any(|e| e.legacy && e.record.kind == Kind::Background && e.paths.dir == root.dir));
     record.expires_at = 1;
-    save_shared(&paths, &record).unwrap();
+    save_shared(&paths, &record).await.unwrap();
     let lock = crate::daemon::lock_daemon(&paths).unwrap().unwrap();
-    prune(&root).unwrap();
+    prune(&root).await.unwrap();
     assert!(paths.dir.exists());
     drop(lock);
-    prune(&root).unwrap();
+    prune(&root).await.unwrap();
     assert!(!paths.dir.exists());
     assert!(shared_path(&root).exists());
     assert!(create_paths(&root, "../escape").is_err());
@@ -112,7 +112,7 @@ async fn rollback_keeps_retry_marker_when_delete_fails() {
     crate::paths::ensure_private_dir(&paths.dir).unwrap();
     let mut record = entry("abcdefghij", None, false).record;
     record.api = api.clone();
-    save_shared(&paths, &record).unwrap();
+    save_shared(&paths, &record).await.unwrap();
     crate::state::Persisted { tunnel_id: Some(record.tunnel_id.clone()), ..Default::default() }
         .save(&paths.state_file)
         .unwrap();
@@ -147,7 +147,7 @@ async fn unshare_all_continues_after_partial_failure_and_keeps_retry_record() {
         let paths = create_paths(&root, id).unwrap();
         let mut record = entry(id, None, false).record;
         record.api = api.clone();
-        save_shared(&paths, &record).unwrap();
+        save_shared(&paths, &record).await.unwrap();
         listed.push(Entry { paths, record, legacy: false });
     }
     let login = crate::login::Login { name: "test".into(), api, server: String::new(), token: "tncli_test".into() };
@@ -156,9 +156,80 @@ async fn unshare_all_continues_after_partial_failure_and_keeps_retry_record() {
     assert!(root.dir.join("shares/aaaaaaaaaa/share.json").exists());
     assert!(!root.dir.join("shares/bbbbbbbbbb").exists());
     // A new share must not prune a retry record merely because a Stop was accepted.
-    prune(&root).unwrap();
+    prune(&root).await.unwrap();
     let remaining = entries(&root).unwrap();
     assert_eq!(remaining.len(), 1);
     assert!(select(&remaining, None).is_ok());
     std::fs::remove_dir_all(root.dir).unwrap();
+}
+
+#[tokio::test]
+async fn offline_unshare_waits_for_a_daemon_with_a_loaded_snapshot() {
+    use crate::ipc::{Request, Response, Status};
+    use crate::state::Persisted;
+    use std::time::Duration;
+    use tunnel_protocol::{read_json_line, write_json_line};
+    let paths = Paths::at(std::env::temp_dir().join(format!("tn-start-{:x}", rand::random::<u32>()))).for_share();
+    crate::paths::ensure_private_dir(&paths.dir).unwrap();
+    let mut shared = entry("abcdefghij", None, false).record;
+    shared.token = Some("tntun_synthetic".into());
+    shared.ports = vec![3000, 5173];
+    save_shared(&paths, &shared).await.unwrap();
+    Persisted {
+        token: shared.token.clone().unwrap(),
+        ports: shared.ports.clone(),
+        tunnel_id: Some(shared.tunnel_id.clone()),
+        ..Default::default()
+    }
+    .save(&paths.state_file)
+    .unwrap();
+    // Startup owns daemon.lock and has loaded its old snapshot, but has no IPC.
+    let daemon = crate::daemon::lock_daemon(&paths).unwrap().unwrap();
+    let loaded = Persisted::load_strict(&paths.state_file).unwrap().unwrap();
+    let before = std::fs::read(&paths.state_file).unwrap();
+    let failed = super::lifecycle::unshare_selected(&paths, &shared, vec![3000]).await.unwrap_err();
+    assert!(failed.to_string().contains("no ports changed"));
+    assert_eq!(std::fs::read(&paths.state_file).unwrap(), before);
+    assert_eq!(load_shared(&paths).unwrap().ports, [3000, 5173]);
+    let removal = super::lifecycle::unshare_selected(&paths, &shared, vec![3000]);
+    tokio::pin!(removal);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut removal).await.is_err());
+    assert_eq!(std::fs::read(&paths.state_file).unwrap(), before);
+    assert_eq!(load_shared(&paths).unwrap().ports, [3000, 5173]);
+    let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+    // The startup's subsequent save must not undo an offline success.
+    loaded.save(&paths.state_file).unwrap();
+    let serving = async {
+        let (_daemon, mut loaded) = (daemon, loaded);
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let mut rd = tokio::io::BufReader::new(rd);
+        let mut buf = String::new();
+        assert!(matches!(read_json_line::<_, Request>(&mut rd, &mut buf).await.unwrap(), Some(Request::Status)));
+        let status = Status { features: vec!["expect".into()], ..Status::stopped() };
+        write_json_line(&mut wr, &Response::Status { status }).await.unwrap();
+        assert!(matches!(
+            read_json_line::<_, Request>(&mut rd, &mut buf).await.unwrap(),
+            Some(Request::Unexpose { port: 3000, .. })
+        ));
+        loaded.ports.retain(|p| *p != 3000);
+        loaded.save(&paths.state_file).unwrap();
+        let status = Status::from_persisted(&loaded, crate::ipc::ConnState::Connected);
+        write_json_line(&mut wr, &Response::Status { status }).await.unwrap();
+    };
+    let (result, _) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(&mut removal, serving) }).await.unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(Persisted::load_strict(&paths.state_file).unwrap().unwrap().ports, [5173]);
+    assert_eq!(load_shared(&paths).unwrap().ports, [5173]);
+    assert_eq!(
+        crate::registry::Registry::discover(&paths)
+            .into_iter()
+            .find(|r| r.share.tunnel_id == shared.tunnel_id)
+            .unwrap()
+            .share
+            .ports,
+        [5173]
+    );
+    std::fs::remove_dir_all(&paths.dir).unwrap();
 }

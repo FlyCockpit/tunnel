@@ -80,6 +80,9 @@ impl Server {
     pub fn rename(&self, id: &str, name: &str) {
         self.data.lock().unwrap().tunnels.get_mut(id).unwrap().body["name"] = name.into();
     }
+    pub fn replace(&self, id: &str) {
+        self.data.lock().unwrap().tunnels.get(id).unwrap().end.send_replace(Some(CloseReason::Replaced));
+    }
     pub fn expire(&self, id: &str) {
         let mut data = self.data.lock().unwrap();
         let tunnel = data.tunnels.get_mut(id).unwrap();

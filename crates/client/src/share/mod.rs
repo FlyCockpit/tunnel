@@ -57,9 +57,16 @@ pub async fn share(
         if entry.record.api != login.api {
             bail!("logged in to a different API; log in to the share's original API");
         }
-        // Any password prompt comes first: `unshare` must not wait for it.
         let wanted = if access.explicit() { Some(access.to_json()?) } else { None };
-        let _operation = registry::operation_lock(&entry.paths).await?;
+        let reservation = crate::registry::Reservation::for_share(&entry.paths, &entry.record).await?;
+        // A legacy root serving something else is never repaired.
+        if entry.legacy && Persisted::load(&entry.paths.state_file).is_some_and(|s| !entry.record.owns(&s)) {
+            bail!("the root daemon no longer serves share {}", terminal_text(&entry.record.tunnel_id));
+        }
+        if let Some(reservation) = &reservation {
+            entry.paths = reservation.prepare(&root, false)?;
+        }
+        let _operation = if reservation.is_none() { Some(registry::operation_lock(&entry.paths).await?) } else { None };
         entry.record = registry::load_shared(&entry.paths).context("share was removed concurrently")?;
         if entry.record.ending {
             bail!("share deletion is pending; retry `tunnel unshare {}`", terminal_text(&entry.record.tunnel_id));
@@ -105,19 +112,22 @@ pub async fn share(
             limited: info.traffic_limited,
             name: shared.name.clone(),
         };
-        let result = expose_and_show(&entry.paths, &api, plan, &out, None, report).await?;
+        if let Some(reservation) = &reservation {
+            reservation.resume().await?;
+        }
+        let result = expose_and_show(&entry.paths, &api, plan, &out, None, report, reservation.as_ref()).await;
         if let Some(state) = Persisted::load(&entry.paths.state_file) {
             shared.ports = state.ports;
             shared.target = state.target;
         }
         shared.expires_at = info.expires_at;
-        registry::save_shared(&entry.paths, &shared)?;
-        return Ok(result.err().unwrap_or(0));
+        registry::save_shared(&entry.paths, &shared).await?;
+        return Ok(result?.err().unwrap_or(0));
     }
     // Prompt before installing signal handlers; Ctrl-C during a password prompt still exits normally.
     let wanted = access.to_json()?;
     let signals = foreground.as_ref().map(|_| Signals::install()).transpose()?;
-    registry::prune(&root)?;
+    registry::prune(&root).await?;
     let kind = match &foreground {
         Some(Foreground { duration_s: Some(_) }) => Kind::For,
         Some(_) => Kind::Foreground,
@@ -128,7 +138,9 @@ pub async fn share(
     let created = api.create_tunnel(&label, name.as_deref(), lifetime, &wanted).await?;
     let id = created.id.clone();
     let mut new_paths = None;
-    let written = (|| -> anyhow::Result<Shared> {
+    let written = async {
+        let _reservation =
+            if kind == Kind::Background { crate::registry::Reservation::create(&id).await? } else { None };
         if id.len() != 10 || !registry::valid_id(&id) {
             bail!("invalid tunnel id from server: {}", terminal_text(&id));
         }
@@ -148,7 +160,7 @@ pub async fn share(
             expires_at: created.expires_at,
             ending: false,
         };
-        registry::save_shared(&paths, &shared)?;
+        registry::save_shared(&paths, &shared).await?;
         Persisted {
             server: shared.server.clone(),
             token: created.tunnel_token.clone(),
@@ -159,7 +171,8 @@ pub async fn share(
         }
         .save(&paths.state_file)?;
         Ok(shared)
-    })();
+    }
+    .await;
     let shared = match written {
         Ok(shared) => shared,
         Err(e) => {
@@ -192,12 +205,11 @@ pub async fn share(
             Setup::Interrupted
         },
         _ = tokio::time::sleep(end.remaining(crate::ice::unix_now())), if foreground.is_some() => Setup::Due,
-        result = expose_and_show(&paths, &api, plan, &out, foreground.as_ref(), report) => Setup::Done(result),
+        result = expose_and_show(&paths, &api, plan, &out, foreground.as_ref(), report, None) => Setup::Done(result),
     };
     let code = match setup {
         Setup::Interrupted | Setup::Due => {
             let deleted = lifecycle::unshare_tunnel(&paths, &shared, Ok(Some(login)), true).await;
-            lifecycle::remove_folder(&paths, deleted).await;
             return Ok(match setup {
                 Setup::Interrupted => 130,
                 _ => i32::from(!deleted),
@@ -207,15 +219,13 @@ pub async fn share(
         Setup::Done(Ok(Err(code))) => code,
         Setup::Done(Err(e)) => {
             // Clean up even if start failed before a socket became available.
-            let deleted = lifecycle::unshare_tunnel(&paths, &shared, Ok(Some(login.clone())), true).await;
-            lifecycle::remove_folder(&paths, deleted).await;
+            lifecycle::unshare_tunnel(&paths, &shared, Ok(Some(login.clone())), true).await;
             return Err(e);
         }
     };
     let Some(signals) = signals else {
         if code != 0 {
-            let deleted = lifecycle::unshare_tunnel(&paths, &shared, Ok(Some(login)), true).await;
-            lifecycle::remove_folder(&paths, deleted).await;
+            lifecycle::unshare_tunnel(&paths, &shared, Ok(Some(login)), true).await;
         }
         return Ok(code);
     };
@@ -237,7 +247,6 @@ pub async fn share(
         ended = None;
     }
     let deleted = lifecycle::unshare_tunnel(&paths, &shared, Ok(Some(login)), out.json).await;
-    lifecycle::remove_folder(&paths, deleted).await;
     Ok(ended.unwrap_or(if deleted { 0 } else { 1 }))
 }
 
@@ -256,8 +265,7 @@ async fn rollback(api: &Api<'_>, login: &Login, id: &str, paths: Option<&Paths>)
             api: login.api.clone(),
             ..Shared::default()
         });
-        let deleted = lifecycle::unshare_tunnel(paths, &shared, Ok(Some(login.clone())), true).await;
-        lifecycle::remove_folder(paths, deleted).await;
+        lifecycle::unshare_tunnel(paths, &shared, Ok(Some(login.clone())), true).await;
         return;
     }
     if let Err(e) = api.delete_tunnel(id).await {
@@ -265,7 +273,8 @@ async fn rollback(api: &Api<'_>, login: &Login, id: &str, paths: Option<&Paths>)
     }
 }
 
-/// The 1.0 root record stays in place until explicitly unshared.
+/// The 1.0 root record stays in place until explicitly unshared. Root commands
+/// refuse it: only share commands reserve a share and keep its record in step.
 pub(crate) async fn guard_legacy(root: &Paths, token: Option<&str>) -> anyhow::Result<()> {
     let Some(shared) = registry::load_shared(root) else { return Ok(()) };
     let state = Persisted::load(&root.state_file);
@@ -278,12 +287,11 @@ pub(crate) async fn guard_legacy(root: &Paths, token: Option<&str>) -> anyhow::R
         false
     };
     // A stopped daemon counts too: its saved state is all that can restart the share.
-    if (running || ours.is_some()) && token.is_none_or(|t| ours.as_deref() != Some(t)) {
+    if running || ours.is_some() || token.is_some_and(|t| shared.token.as_deref() == Some(t)) {
+        let id = terminal_text(&shared.tunnel_id);
         bail!(
-            "the root daemon belongs to share {} ({}), made by tunnel 1.0; run `tunnel unshare {}` first",
-            terminal_text(&shared.tunnel_id),
+            "the root daemon belongs to share {id} ({}), made by tunnel 1.0; change its ports with `tunnel share <PORT> --to {id}` and `tunnel unshare {id} <PORT>`, or run `tunnel unshare {id}` first",
             terminal_text(shared.name.as_deref().unwrap_or("unnamed")),
-            terminal_text(&shared.tunnel_id)
         );
     }
     Ok(())

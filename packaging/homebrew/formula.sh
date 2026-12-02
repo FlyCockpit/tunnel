@@ -50,10 +50,19 @@ class Tunnel < Formula
     bin.install "tunnel"
   end
 
+  service do
+    run [opt_bin/"tunnel", "service", "run"]
+    keep_alive successful_exit: false
+    environment_variables TUNNEL_SERVICE_FATAL_OK: "1"
+    log_path var/"log/tunnel.log"
+    error_log_path var/"log/tunnel.err.log"
+  end
+
   def caveats
     <<~EOS
       Sign this machine in to your server (you approve it in the browser):
         tunnel login https://<your tunnel server>
+      For automatic share restoration, choose tunnel service install or brew services start tunnel; use only one.
     EOS
   end
 

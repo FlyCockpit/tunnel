@@ -91,8 +91,8 @@ A target is a share's id, or a name (`--name`) that exactly one share has; an
 id always wins. Without one, a command acts only when exactly one live share
 exists, and says which; with several it refuses and lists them. In `unshare`
 an all-digit argument that is no share's id is a port, and a port alone acts on
-the only share that has it. A share that expired or was deleted on the server
-stays in `status` until a later `share` clears it. `unshare --all` goes on past
+the only share that has it. Without the user service, a share that expired or was deleted on the server
+stays in `status` until a later `share` clears it. The service forgets these records. `unshare --all` goes on past
 failures, keeps what it could not delete for another try, and then exits 1.
 
 `share`, `link` and `links` take `--json` for scripts and agents. `share --json`
@@ -181,8 +181,9 @@ visitor password). The share's socket path must fit the system's limit (107
 bytes; 103 on macOS): `share` refuses a state directory given explicitly that
 is too long, and keeps shares of a too long `$XDG_RUNTIME_DIR` under
 `/tmp/tunnel-<uid>/shares`. A share made by 1.0 (`share.json` beside `state.json`)
-is listed and managed in place; until it is unshared, `stop` and an `expose` with
-another token refuse.
+is listed and managed in place; until it is unshared, `expose`, `unexpose`, `stop`
+and `daemon` refuse its state directory: use `share <PORT> --to <ID>` and
+`unshare <ID> [PORT]`.
 
 `ice --format env` prints `export K='v'` lines for `TURN_URLS`
 (comma-separated `turn:`/`turns:` URLs), `TURN_USERNAME`, `TURN_CREDENTIAL`,
@@ -201,6 +202,7 @@ If the port is taken, use `TUNNEL_ICE_FILE`. The bearer token lives in
 | 1 | Error (message on stderr) |
 | 3 | Revoked: the tunnel was deleted or expired, or the token was rejected. Create a new tunnel. |
 | 4 | Replaced: another client connected with this token. The daemon stopped instead of fighting it. |
+| 5 | Fatal service setup: no login, unusable runtime/registry directory, or startup lock/socket failure. Under launchd and `brew services` this is logged and exits 0 to avoid a restart loop. |
 
 `ice --exec` replaces the client process and returns the executed command's exit
 status. Invalid command-line arguments exit with code 2 (Clap).
@@ -208,6 +210,136 @@ status. Invalid command-line arguments exit with code 2 (Clap).
 The daemon exits with the same terminal codes. A revoked daemon is never restarted until
 a different token is supplied; a replaced one can be restarted by an explicit
 `expose` or `share`, or by supplying a different token. These codes are stable.
+
+## Persistent shares and the user service
+
+Every **background** share is saved even without a service, as one JSON file at
+`$XDG_STATE_HOME/tunnel/shares/<id>.json`. Only an absolute `XDG_STATE_HOME` is
+used; the default on Linux and macOS is `~/.local/state/tunnel/shares`.
+With `--state-dir` or `TUNNEL_STATE_DIR`, the registry is instead
+`<state-dir>/registry`, so temporary state remains self-contained.
+Directories are owned by the current user and mode 0700; records are 0600.
+Records contain the tunnel id, server, API, tunnel token, desired ports, target,
+name, kind, creation and expiry times, runtime directory, and `removing` and
+`replaced` flags. They never contain the visitor password. Treat the registry
+as credentials. `--for` and `--until-exit` shares never enter this registry.
+A 1.0 root `share.json` is adopted when its tunnel token is known. Adoption
+only fills a missing registry record; listing never overwrites an existing one.
+If the registry is unusable, runtime commands still work and warn once on
+stderr that background shares will not survive a reboot. Missing `HOME` alone
+is silent. Service inspection is also best effort in `tunnel status`.
+
+`status` merges runtime and persistent records. After a reboot without a
+service, registry-only shares appear as not connected; they can be selected,
+unshared, or restarted with `share <PORT> --to <ID>`. Unshare marks a record
+before stopping its daemon and deletes it after server deletion succeeds.
+Registry lock contention is retried for up to five seconds. If a persistent
+record exists and can be read, failure to save its removal mark fails unshare
+before stopping the daemon, including when the registry has become read-only.
+A failed server deletion leaves that durable mark for retry, so restoration
+skips the share. Shares without a persistent record, or without a resolvable
+registry (for example, no `HOME`), still unshare using runtime files. Offline port removal holds `daemon.lock`; if a
+starting daemon holds it, unshare waits up to five seconds for IPC and otherwise
+fails without changing ports.
+
+Background mutations and starts share a persistent `<id>.lock` reservation in
+the registry, including operations from different runtime roots. Under this
+reservation each operation rereads the record, chooses the running daemon's
+location, the existing recorded directory, or the current runtime root, and
+repairs missing `share.json` and `state.json` under `daemon.lock`. Unshare keeps
+the reservation through mutation; startup keeps it until the child owns
+`daemon.lock`, answers IPC, or exits. Reservation files are retained to avoid
+splitting a held lock inode.
+
+```sh
+tunnel service install          # opt in and start; refuses root
+tunnel service status [--json]  # manager, linger, binary and supervisor versions
+tunnel service uninstall        # stop/remove service; keep registry and linger
+tunnel unshare --all             # separately delete all shares
+```
+
+On Linux the service is `~/.config/systemd/user/tunnel.service`
+(`XDG_CONFIG_HOME` is respected and passed to the service). Before writing,
+installation checks the user bus and the running manager's `UnitPath`. If the
+chosen unit directory is absent from that search path, installation refuses
+without writing; unset a shell-only `XDG_CONFIG_HOME` or configure the manager
+before retrying. If it is unreachable, log in directly as your
+ordinary user instead of using `su`, or have an administrator enable lingering
+and try again. Manager commands and the unit environment fill a missing
+`XDG_RUNTIME_DIR` from `/run/user/<uid>` only when that directory exists and
+belongs to you. Ordinary CLI commands keep the 1.0 rule:
+`$XDG_RUNTIME_DIR/tunnel`, else `/tmp/tunnel-<uid>`. Shares are found through
+their registry records' runtime directories. Supervisor discovery first tries
+the current runtime root, then the owned Linux `/run/user/<uid>/tunnel` root;
+explicit state directories never use that fallback.
+Installation attempts to enable lingering
+without sudo or an interactive password prompt. With lingering, shares start at
+boot and survive logout. If refused, installation still succeeds, but shares
+stop at logout; the output gives `sudo loginctl enable-linger <user>`.
+Both status commands warn when an installed service lacks lingering.
+
+On macOS the LaunchAgent is
+`~/Library/LaunchAgents/com.flycockpit.tunnel.plist`; it starts when you log in.
+It prefers a reachable `gui/<uid>` domain, falling back to `user/<uid>`.
+Status and login recovery discover existing jobs in both domains. Installation
+unloads every existing job before bootstrapping into the preferred domain;
+uninstall confirms all discovered jobs are unloaded before deleting the plist.
+Domain probes treat only known missing-domain responses as absent. Initial
+probes reject timeouts and indeterminate domain/job states before publishing
+or deleting the plist.
+Logs in `~/Library/Logs/tunnel` are capped by truncating oversized files in
+place at supervisor startup and periodically (4 MiB per file).
+Uninstall removes our logs and the log directory if empty.
+
+Installation refuses explicit state directories and custom `XDG_STATE_HOME`
+settings, and refuses a binary in temporary or `target/debug` / `target/release`
+directories unless `--force` is given. It uses a canonical executable path, or
+Homebrew's existing stable `opt/tunnel/bin/tunnel` link. Homebrew also offers
+`brew services start tunnel`; choose it or `tunnel service install`. Installation
+refuses a detected Homebrew service. Service management never overwrites or
+removes a definition without Tunnel's generated-file marker.
+
+After login, an installed stopped service is started again. On a terminal
+(stdin and stdout), login offers installation once, default yes. The offer marker
+persists at `$XDG_STATE_HOME/tunnel/service-offered` (default
+`~/.local/state/tunnel/service-offered`), or `<state-dir>/service-offered` with
+an explicit state directory. `login --service`
+and `login --no-service` decide without prompting. Noninteractive login without
+a flag prints an installation hint. A service installation failure never fails
+an otherwise successful login.
+
+`tunnel service run` supervises one separate child daemon per background share.
+Its runtime state reads reject symlinks, nonregular files (including FIFOs), and
+files larger than 128 KiB. A bad share is reported and skipped while other shares
+and supervisor control requests continue.
+A second supervisor on the same runtime root logs one line and exits 0.
+An unusable record or share is skipped independently, with one warning per
+change; control request errors are answered only to that client. Only fatal
+startup states exit 5 (0 under launchd and `brew services`); other supervisor errors, including
+failed upgrade re-execution, exit 1 so the manager can restart it. It
+restores offline: each daemon determines liveness through its tunnel connection.
+Exit 3 forgets the record, exit 4 marks it replaced without restarting it (the
+daemon also marks it itself, so this holds without the service), and
+an accepted unshare is never restarted. Each daemon writes a start id into
+`daemon.lock`; an exit counts only while the lock still names that daemon. Other failures restart after exponential
+backoff from 1 to 60 seconds, reset after a stable minute. Existing daemons in
+the recorded or current runtime location retain their locks and are polled.
+The control socket `<runtime-root>/service.sock` is 0600 and uses bounded newline
+JSON requests: `{"type":"start","tunnel_id":"<id>"}` or `{"type":"status"}`.
+Status returns `version`, `exe`, `pid`, and `shares` under its `status` field.
+Background share commands prefer this socket with a short timeout and fall back
+to their usual detached daemon. Foreground shares always own their daemon.
+SIGTERM/SIGINT stop and reap supervisor children within five seconds while
+keeping state and registry; SIGHUP does not stop the supervisor.
+
+The supervisor checks its stable executable pathname every 30 seconds using
+device, inode, size and mtime. A change must remain stable across two checks
+and the replacement must successfully answer `--version` within a timeout.
+Once all its child daemons report zero open visitor streams (`active_streams`
+in daemon status), it stops/reaps its children and re-executes the same path
+with the same arguments; restoration starts daemons on the new version. This
+also works when Linux's `current_exe()` names a deleted old binary after an
+atomic upgrade. A busy share delays the upgrade until streams finish.
 
 ## Supervised daemon
 

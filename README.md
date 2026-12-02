@@ -748,6 +748,11 @@ until `tunnel unshare`. `share --for=8h` ends by itself and `share --until-exit`
 ends with the command (Ctrl-C, SIGTERM or SIGHUP). `tunnel help agent` prints the
 agent skill (`docs/agent/SKILL.md`).
 
+`tunnel service install` (opt-in; `tunnel login` offers it once) brings
+background shares back after a reboot and keeps them up after logout, on Linux
+with lingering on; on macOS they come back when you log in. See the
+[client README](crates/client/README.md#persistent-shares-and-the-user-service).
+
 The login code is single-use and expires after 15 minutes. Enrollment exchanges
 it for a long-lived `tncli_` client token saved locally; it lasts until the client
 is deleted. A client token can manage only the tunnels it created and their

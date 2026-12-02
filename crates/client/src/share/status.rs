@@ -75,6 +75,7 @@ async fn query_entry(entry: &mut Entry) -> Status {
     }
     let recover =
         operation.is_some() && entry.record.kind == Kind::Background && !entry.ended() && !entry.record.ending;
+    drop(operation);
     query(&entry.paths, recover).await
 }
 
@@ -87,7 +88,17 @@ async fn inspect(mut entry: Entry, login: Option<&Login>) -> Inspection {
     } else {
         status
     };
+    if status.state == ConnState::Stopped
+        && crate::registry::Registry::discover(&Paths::at(entry.paths.dir.clone()))
+            .iter()
+            .any(|r| r.share.tunnel_id == entry.record.tunnel_id && r.replaced)
+    {
+        status.state = ConnState::Replaced;
+    }
     status.tunnel_id = Some(entry.record.tunnel_id.clone());
+    if status.target.is_none() {
+        status.target = entry.record.target;
+    }
     if status.ports.is_empty() {
         status.ports = entry
             .record
@@ -168,9 +179,16 @@ pub(crate) async fn status(json_output: bool) -> anyhow::Result<i32> {
     let name = top_info.map_or_else(|| top_item.and_then(|i| i.entry.record.name.as_deref()), |i| i.name.as_deref());
     let access = top_info.map(|info| &info.access);
     let shares: Vec<_> = inspections.iter().map(share_json).collect::<anyhow::Result<_>>()?;
+    let service = crate::service::installed_summary().ok().flatten();
+    if !json_output && service.as_ref().is_some_and(|s| s["linger"] == false) {
+        eprintln!("tunnel: lingering is off: shares stop at logout; run `tunnel service install` to enable it.");
+    }
     if json_output {
         let mut value = top.to_json(access, name)?;
         value["shares"] = json!(shares);
+        if let Some(service) = service {
+            value["service"] = service;
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         // The root daemon (`expose`), or that nothing runs; a 1.0 share is listed below.

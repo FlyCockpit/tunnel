@@ -1,6 +1,9 @@
+// The shared fixtures expose helpers used by different integration targets.
+#[allow(dead_code)]
 #[path = "support/server.rs"]
 mod server;
 
+#[allow(dead_code)]
 #[path = "support/machine.rs"]
 mod machine;
 
@@ -181,7 +184,9 @@ async fn legacy_root_share_is_managed_in_place_and_preserves_a_different_root_tu
     assert_eq!(id(&added), legacy_id);
     assert!(!machine.root.join("shares").exists());
     assert!(machine.json(&["links", legacy_id, "--json"]).await["links"].as_array().unwrap().len() >= 2);
-    for mut command in [machine.command(&["stop"]), machine.command(&["expose", "8080"])] {
+    let refused =
+        [machine.command(&["stop"]), machine.command(&["expose", "8080"]), machine.command(&["unexpose", "3000"])];
+    for mut command in refused {
         command.env("TUNNEL_TOKEN", "tntun_other");
         let output = command.output().await.unwrap();
         assert_eq!(output.status.code(), Some(1));

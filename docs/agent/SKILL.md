@@ -133,5 +133,6 @@ revocation (the output includes its URL when known).
 - Links are credentials: keep them out of logs, commits, issues and unrelated chats.
 - Never write passwords, TURN credentials or preview hostnames into source files.
 - Do not change server settings or try other servers.
+- Do not install the user service unless the human asks.
 - Unshare your own share when the human is done; preserve a background share
   they asked to keep available after your shell ends.

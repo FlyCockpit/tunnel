@@ -8,9 +8,54 @@ use tokio::process::{Child, Command};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tunnel");
 
+/// Own long-lived CLI processes through assertion unwinding as well as normal exit.
+pub struct Process {
+    child: Child,
+    group: bool,
+}
+impl Process {
+    pub fn new(child: Child, group: bool) -> Self {
+        Self { child, group }
+    }
+}
+impl std::ops::Deref for Process {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for Process {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let Some(pid) = self.child.id() else { return };
+        let target = if self.group { -(pid as i32) } else { pid as i32 };
+        // SAFETY: this unreaped child (and its private group) belongs to the test.
+        unsafe {
+            libc::kill(target, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while self.child.try_wait().ok().flatten().is_none() {
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: the child has not been reaped, so its PID cannot be reused.
+                unsafe {
+                    libc::kill(target, libc::SIGKILL);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 pub struct Machine {
     pub root: PathBuf,
     ice_port: u16,
+    explicit: bool,
+    runtime: PathBuf,
 }
 
 impl Machine {
@@ -26,7 +71,21 @@ impl Machine {
         )
         .unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        Self { root, ice_port: port }
+        Self { runtime: root.clone(), root, ice_port: port, explicit: true }
+    }
+
+    pub fn new_default(api: &str, ws: &str) -> Self {
+        let mut machine = Self::new(api, ws);
+        machine.explicit = false;
+        machine.move_runtime("run-a");
+        machine
+    }
+    pub fn move_runtime(&mut self, name: &str) {
+        self.runtime = self.root.join(name);
+        std::fs::create_dir(&self.runtime).unwrap();
+    }
+    pub fn state_root(&self) -> PathBuf {
+        if self.explicit { self.root.clone() } else { self.runtime.join("tunnel") }
     }
 
     fn std_command(&self, args: &[&str]) -> std::process::Command {
@@ -35,12 +94,13 @@ impl Machine {
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
-            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("TUNNEL_ICE_PORT", self.ice_port.to_string())
-            .env("TUNNEL_SHARE_PASSWORD", "synthetic-test-password")
-            .arg("--state-dir")
-            .arg(&self.root)
-            .args(args);
+            .env("TUNNEL_SHARE_PASSWORD", "synthetic-test-password");
+        if self.explicit {
+            cmd.arg("--state-dir").arg(&self.root);
+        }
+        cmd.args(args);
         cmd
     }
 
@@ -74,13 +134,15 @@ impl Machine {
             .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&output.stdout)))
     }
 
-    pub async fn foreground(&self, flag: &str) -> (Child, Value) {
-        let mut child = self
-            .command(&["share", "9090", flag, "--name", "foreground", "--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+    pub async fn foreground(&self, flag: &str) -> (Process, Value) {
+        let mut child = Process::new(
+            self.command(&["share", "9090", flag, "--name", "foreground", "--json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+            false,
+        );
         let mut line = String::new();
         tokio::time::timeout(
             Duration::from_secs(25),
@@ -94,7 +156,7 @@ impl Machine {
     }
 
     pub fn share_dir(&self, id: &str) -> PathBuf {
-        self.root.join("shares").join(id)
+        self.state_root().join("shares").join(id)
     }
 }
 
@@ -117,7 +179,7 @@ impl Drop for Machine {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        stop_sockets(&self.root);
+        stop_sockets(&self.state_root());
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -132,6 +194,18 @@ fn stop_sockets(root: &Path) {
             let _ = sock.write_all(b"{\"type\":\"stop\"}\n");
             let _ = sock.read(&mut [0; 1024]);
         }
+        // A Stop reply precedes the daemon's exit and state removal.
+        if let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join("daemon.lock")) {
+            use std::os::fd::AsRawFd;
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            // SAFETY: the file owns this descriptor throughout the bounded wait.
+            while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 
@@ -139,13 +213,15 @@ pub fn id(value: &Value) -> &str {
     value["tunnel"].as_str().unwrap()
 }
 
-pub async fn ipc(root: &Path, request: Value) {
+pub async fn ipc(root: &Path, request: Value) -> Value {
     use tokio::io::AsyncWriteExt;
     let mut sock = tokio::net::UnixStream::connect(root.join("daemon.sock")).await.unwrap();
     sock.write_all(format!("{request}\n").as_bytes()).await.unwrap();
     let mut response = String::new();
     BufReader::new(sock).read_line(&mut response).await.unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["type"], "status");
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["type"], "status");
+    response
 }
 
 /// Stop replies precede state removal; only the released lock proves exit.

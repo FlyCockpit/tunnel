@@ -19,6 +19,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `tunnel share --until-exit` stays in the foreground and unshares on Ctrl-C,
   SIGTERM or SIGHUP; its tunnel lives for `--ttl`.
 - `tunnel status` lists every share on the machine (`shares` in `--json`).
+- Shares can survive a reboot and logout: `tunnel service install` adds a user
+  service (systemd user unit on Linux, LaunchAgent on macOS) that brings
+  background shares back and keeps one daemon per share running; `tunnel service
+  uninstall` and `status` manage it, `brew services start tunnel` runs the same,
+  and `tunnel login` offers it once on a terminal (`--service`/`--no-service`).
+  It follows an upgraded binary once no visitor stream is open. Background
+  shares are recorded in `~/.local/state/tunnel/shares` (their tunnel tokens,
+  never a visitor password), service or not. Without the service nothing else
+  changes.
 - `share` prints where the owner opens the preview signed in (`open_url` in
   `--json`).
 

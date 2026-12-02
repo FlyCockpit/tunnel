@@ -1,65 +1,18 @@
 //! Private share records, legacy discovery, and a single target selection policy.
 
-use std::fs::{self, File};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
+use anyhow::bail;
 
 use crate::login::{Api, Login};
 use crate::paths::{Paths, check_private_dir, ensure_private_dir, terminal_text};
-use crate::state::{Persisted, write_atomic};
+use crate::state::Persisted;
+use crate::storage::Lock;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Kind {
-    #[default]
-    Background,
-    Foreground,
-    For,
-}
-
-impl Kind {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Background => "background",
-            Self::Foreground => "foreground",
-            Self::For => "for",
-        }
-    }
-}
-
-/// Never contains the visitor password. Defaults read the 1.0 record in place.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(super) struct Shared {
-    pub(super) tunnel_id: String,
-    pub(super) api: String,
-    #[serde(default)]
-    pub(super) token: Option<String>,
-    #[serde(default)]
-    pub(super) server: String,
-    #[serde(default)]
-    pub(super) ports: Vec<u16>,
-    #[serde(default)]
-    pub(super) target: Option<std::net::IpAddr>,
-    #[serde(default)]
-    pub(super) name: Option<String>,
-    #[serde(default)]
-    pub(super) kind: Kind,
-    #[serde(default)]
-    pub(super) created_at: i64,
-    #[serde(default = "unknown_expiry")]
-    pub(super) expires_at: i64,
-    #[serde(default)]
-    pub(super) ending: bool,
-}
-
-fn unknown_expiry() -> i64 {
-    super::output::NEVER_EXPIRES
-}
+use crate::registry::Registry;
+pub(super) use crate::registry::{Kind, Shared};
 
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -78,7 +31,7 @@ impl Entry {
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
-    (3..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    Shared::valid_id(id)
 }
 
 pub(super) fn shared_path(paths: &Paths) -> PathBuf {
@@ -107,72 +60,26 @@ pub(super) fn load_shared(paths: &Paths) -> Option<Shared> {
     Some(shared)
 }
 
-/// Short record transactions only: never hold this blocking lock across an await.
-pub(super) fn share_lock(paths: &Paths) -> anyhow::Result<File> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(paths.dir.join("share.lock"))?;
-    // SAFETY: file owns the fd until the returned lock is dropped.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("locking share.lock");
-    }
-    Ok(file)
-}
-
 /// Serializes commands without blocking the runtime while another command is awaiting IO.
-pub(super) async fn operation_lock(paths: &Paths) -> anyhow::Result<File> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(paths.dir.join("operation.lock"))?;
+pub(super) async fn operation_lock(paths: &Paths) -> anyhow::Result<Lock> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        // SAFETY: file owns the fd throughout the operation.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
+        if let Some(lock) = crate::storage::lock(&paths.dir.join("operation.lock"), false)? {
+            return Ok(lock);
         }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(e.into());
-        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "share operation is busy; retry");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-pub(super) fn save_shared(paths: &Paths, shared: &Shared) -> anyhow::Result<()> {
-    let _lock = share_lock(paths)?;
-    let mut shared = shared.clone();
-    if let Some(current) = load_shared(paths).filter(|s| s.tunnel_id == shared.tunnel_id) {
-        shared.ending |= current.ending;
-    }
-    write_atomic(&shared_path(paths), &serde_json::to_vec_pretty(&shared)?, 0o600)?;
-    Ok(())
+pub(super) async fn save_shared(paths: &Paths, shared: &Shared) -> anyhow::Result<()> {
+    Registry::save_runtime(paths, shared).await
 }
-
-/// Check identity and mark in the same record transaction, preserving any newer root record.
-pub(super) fn mark_ending(paths: &Paths, tunnel_id: &str) -> anyhow::Result<()> {
-    if !paths.dir.exists() {
-        return Ok(());
-    }
-    let _lock = share_lock(paths)?;
-    if let Some(mut shared) = load_shared(paths).filter(|s| s.tunnel_id == tunnel_id) {
-        shared.ending = true;
-        write_atomic(&shared_path(paths), &serde_json::to_vec_pretty(&shared)?, 0o600)?;
-    }
-    Ok(())
+pub(super) async fn mark_ending(paths: &Paths, id: &str) -> anyhow::Result<()> {
+    Registry::remove_runtime(paths, id, false).await
 }
-
-pub(super) fn forget_shared_if(paths: &Paths, tunnel_id: &str) {
-    let Ok(_lock) = share_lock(paths) else { return };
-    if load_shared(paths).is_some_and(|s| s.tunnel_id == tunnel_id) {
-        let _ = fs::remove_file(shared_path(paths));
-    }
+pub(super) async fn forget_shared_if(paths: &Paths, id: &str) -> anyhow::Result<()> {
+    Registry::remove_runtime(paths, id, true).await
 }
 
 pub(crate) fn entries(root: &Paths) -> anyhow::Result<Vec<Entry>> {
@@ -201,8 +108,28 @@ pub(crate) fn entries(root: &Paths) -> anyhow::Result<Vec<Entry>> {
             }
         }
     }
+    merge_persistent(root, &mut entries)?;
     entries.sort_by(|a, b| a.record.tunnel_id.cmp(&b.record.tunnel_id));
     Ok(entries)
+}
+
+fn merge_persistent(root: &Paths, entries: &mut Vec<Entry>) -> anyhow::Result<()> {
+    let records = Registry::discover(root);
+    for record in records {
+        if let Some(entry) = entries.iter_mut().find(|e| e.record.tunnel_id == record.share.tunnel_id) {
+            entry.record.ending |= record.removing || record.share.ending;
+            continue;
+        }
+        // One unusable runtime directory must not hide the other shares.
+        let paths = record.paths(root).unwrap_or_else(|error| {
+            crate::storage::diagnostics::warn(&record.runtime_dir, &error);
+            Paths::at(record.runtime_dir.clone()).for_share()
+        });
+        let mut shared = record.share;
+        shared.ending |= record.removing;
+        entries.push(Entry { paths, record: shared, legacy: false });
+    }
+    Ok(())
 }
 
 pub(super) fn create_paths(root: &Paths, id: &str) -> anyhow::Result<Paths> {
@@ -298,23 +225,29 @@ async fn refresh_names(entries: &mut [Entry]) {
     }
 }
 
-pub(super) fn prune(root: &Paths) -> anyhow::Result<()> {
+pub(super) async fn prune(root: &Paths) -> anyhow::Result<()> {
     for entry in entries(root)?.into_iter().filter(|e| {
         !e.legacy
             && (e.record.expires_at <= crate::ice::unix_now() as i64
                 || Persisted::load(&e.paths.state_file).is_some_and(|p| p.revoked))
     }) {
-        let Ok(Some(_lock)) = crate::daemon::lock_daemon(&entry.paths) else { continue };
-        let _ = fs::remove_dir_all(&entry.paths.dir);
+        if let Err(error) = prune_entry(root, &entry).await {
+            crate::storage::diagnostics::warn(&entry.paths.dir, &error);
+        }
     }
     Ok(())
 }
 
+async fn prune_entry(root: &Paths, entry: &Entry) -> anyhow::Result<()> {
+    let reservation = crate::registry::Reservation::for_share(&entry.paths, &entry.record).await?;
+    let destination = reservation.as_ref().map(|r| r.prepare(root, true)).transpose()?;
+    let paths = destination.as_ref().unwrap_or(&entry.paths);
+    let _operation = if reservation.is_none() { Some(operation_lock(paths).await?) } else { None };
+    let Ok(Some(_lock)) = crate::daemon::lock_daemon(paths) else { return Ok(()) };
+    forget_shared_if(paths, &entry.record.tunnel_id).await?;
+    Registry::remove_files(paths, &entry.record.tunnel_id)
+}
+
 pub(super) fn persisted_share_token(shared: &Shared, persisted: Option<Persisted>) -> Option<String> {
-    persisted
-        .filter(|p| match p.tunnel_id.as_deref() {
-            Some(id) => id == shared.tunnel_id,
-            None => shared.token.as_deref() == Some(p.token.as_str()),
-        })
-        .map(|p| p.token)
+    persisted.filter(|p| shared.owns(p)).map(|p| p.token)
 }

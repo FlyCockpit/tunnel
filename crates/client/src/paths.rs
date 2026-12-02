@@ -14,6 +14,10 @@ pub const ENV_TOKEN: &str = "TUNNEL_TOKEN";
 pub const ENV_SERVER: &str = "TUNNEL_SERVER";
 /// IP literal the daemon dials for exposed ports instead of loopback.
 pub const ENV_TARGET: &str = "TUNNEL_TARGET_HOST";
+/// The id a supervisor gives a daemon it starts (see `daemon::run`).
+pub const ENV_START_ID: &str = "TUNNEL_START_ID";
+/// The registry record of the share a daemon is started for.
+pub const ENV_SHARE_RECORD: &str = "TUNNEL_SHARE_RECORD";
 /// The daemon's state directory, used as is (see [`Paths::resolve`]).
 pub const ENV_STATE_DIR: &str = "TUNNEL_STATE_DIR";
 pub const ENV_ICE_FILE: &str = "TUNNEL_ICE_FILE";
@@ -57,7 +61,7 @@ impl Paths {
     /// `$TUNNEL_STATE_DIR` as given (one daemon and tunnel per directory),
     /// else `$XDG_RUNTIME_DIR/tunnel`, else `/tmp/tunnel-<uid>`.
     pub fn resolve() -> anyhow::Result<Self> {
-        let dir = state_dir(explicit_state_dir()?, std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
+        let dir = state_dir(explicit_state_dir()?, runtime_dir());
         ensure_private_dir(&dir)?;
         Ok(Self::at(dir))
     }
@@ -79,6 +83,13 @@ impl Paths {
 
     pub fn is_share(&self) -> bool {
         self.share
+    }
+
+    /// `…/shares/<id>`: the share's own folder. A 1.0 root is not, it holds
+    /// other shares (and, with an explicit state dir, the registry) as well.
+    pub fn is_folder_of(&self, id: &str) -> bool {
+        self.dir.parent().and_then(|p| p.file_name()).is_some_and(|p| p == "shares")
+            && self.dir.file_name().and_then(|p| p.to_str()) == Some(id)
     }
 
     pub fn for_share(mut self) -> Self {
@@ -111,6 +122,18 @@ fn shares_dir(root: &Path, explicit: bool) -> anyhow::Result<PathBuf> {
         check_socket(&shares.join("0123456789/daemon.sock"))?;
     }
     Ok(PathBuf::from(format!("/tmp/tunnel-{}", uid())).join("shares"))
+}
+
+/// CLI runtime selection retains the 1.0 fallback to /tmp.
+pub(crate) fn runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+}
+
+/// Manager commands may discover the user bus without changing CLI path selection.
+pub(crate) fn user_runtime_dir() -> Option<PathBuf> {
+    let path = PathBuf::from(format!("/run/user/{}", uid()));
+    (cfg!(target_os = "linux") && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == uid()))
+        .then_some(path)
 }
 
 fn state_dir(explicit: Option<PathBuf>, xdg_runtime: Option<PathBuf>) -> PathBuf {
@@ -367,6 +390,7 @@ mod tests {
             PathBuf::from("/run/user/1/wssp/tunnels/s1")
         );
         assert_eq!(state_dir(None, Some(xdg.clone())), xdg.join("tunnel"));
+        assert_eq!(state_dir(None, None), PathBuf::from(format!("/tmp/tunnel-{}", uid())));
         assert_eq!(state_dir(None, Some(PathBuf::from("relative"))), PathBuf::from(format!("/tmp/tunnel-{}", uid())));
         assert!(set_state_dir(PathBuf::from("relative/dir")).is_err());
     }

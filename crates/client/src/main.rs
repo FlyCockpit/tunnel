@@ -13,8 +13,11 @@ mod ice;
 mod ipc;
 mod login;
 mod paths;
+mod registry;
+mod service;
 mod share;
 mod state;
+mod storage;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
@@ -32,6 +35,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage the opt-in user service that restores background shares after reboot/login.
+    Service {
+        #[command(subcommand)]
+        command: service::Command,
+    },
     /// Expose local ports (starts the daemon if needed). Token from TUNNEL_TOKEN.
     Expose {
         #[arg(required = true, num_args = 1.., value_parser = clap::value_parser!(u16).range(1..))]
@@ -81,6 +89,12 @@ enum Cmd {
         /// Do not try to open the approval page in a browser.
         #[arg(long)]
         no_browser: bool,
+        /// Install the user service after login, without prompting.
+        #[arg(long, conflicts_with = "no_service")]
+        service: bool,
+        /// Decline the once-only service offer.
+        #[arg(long)]
+        no_service: bool,
     },
     /// Revoke this machine's server login and remove the local login (also when offline).
     Logout,
@@ -203,7 +217,7 @@ pub enum IceFormat {
 
 fn main() {
     let cli = Cli::parse();
-    let is_daemon = matches!(cli.cmd, Cmd::Daemon { .. });
+    let is_daemon = matches!(cli.cmd, Cmd::Daemon { .. } | Cmd::Service { command: service::Command::Run });
     init_tracing(is_daemon);
     // Fails only if a provider is already installed, which is fine.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -239,6 +253,7 @@ fn main() {
 /// `tunnel share --help` notes on how visitors get in.
 const SHARE_NOTES: &str = "\
 Plain share creates an independent background share that outlives your agent and shell.
+Install `tunnel service install` to restore background shares after reboot/login.
 Record its id; always target it in link, links, unlink --share and unshare. Never act on
 someone else's share. --to <id|name> adds ports; --name renames only with --to.
 
@@ -279,13 +294,26 @@ fn help(topic: Option<&str>) -> anyhow::Result<i32> {
 
 async fn run(cmd: Cmd) -> anyhow::Result<i32> {
     match cmd {
+        Cmd::Service { command } => service::run(command).await,
         Cmd::Help { topic } => help(topic.as_deref()),
         Cmd::Expose { ports, target } => commands::expose(ports, target).await,
         Cmd::Unexpose { port } => commands::unexpose(port).await,
         Cmd::Status { json } => commands::status(json).await,
         Cmd::Ice { format, fresh, exec: _, command, share } => commands::ice(format, fresh, command, share).await,
         Cmd::Stop => commands::stop().await,
-        Cmd::Login { code, name, no_browser } => share::login(code.as_deref(), name.as_deref(), !no_browser).await,
+        Cmd::Login { code, name, no_browser, service, no_service } => {
+            let result = share::login(code.as_deref(), name.as_deref(), !no_browser).await?;
+            if result == 0 {
+                service::after_login(if service {
+                    Some(true)
+                } else if no_service {
+                    Some(false)
+                } else {
+                    None
+                });
+            }
+            Ok(result)
+        }
         Cmd::Logout => share::logout().await,
         Cmd::Share {
             ports,

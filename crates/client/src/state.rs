@@ -54,6 +54,16 @@ impl Persisted {
         Ok(Some(state))
     }
 
+    /// [`Persisted::load_strict`] without following links, blocking on a
+    /// special file or reading more than a state file can hold (for the
+    /// supervisor and the registry, which look at other shares' files).
+    pub fn load_bounded(path: &Path) -> anyhow::Result<Option<Self>> {
+        let Some(bytes) = crate::storage::read(path, 128 * 1024)? else { return Ok(None) };
+        let mut state: Self = serde_json::from_slice(&bytes).map_err(|e| anyhow!("malformed state file: {e}"))?;
+        state.target = state.target.map(crate::paths::validate_target).transpose()?;
+        Ok(Some(state))
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(path, &json, 0o600)

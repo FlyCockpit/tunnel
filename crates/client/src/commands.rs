@@ -25,8 +25,7 @@ pub async fn expose(ports: Vec<u16>, target: Option<String>) -> anyhow::Result<i
     let target = resolve_target(target)?;
     let paths = Paths::resolve()?;
     let token = env_token()?;
-    let saved = crate::state::Persisted::load(&paths.state_file);
-    crate::share::guard_legacy(&paths, token.as_deref().or_else(|| saved.as_ref().map(|p| p.token.as_str()))).await?;
+    crate::share::guard_legacy(&paths, token.as_deref()).await?;
     let req = Request::Expose { ports, token, server, target };
     match ask(&paths, req, true, Report::Text).await? {
         Answer::Response(resp) => {
@@ -41,6 +40,7 @@ pub async fn expose(ports: Vec<u16>, target: Option<String>) -> anyhow::Result<i
 
 pub async fn unexpose(port: u16) -> anyhow::Result<i32> {
     let paths = Paths::resolve()?;
+    crate::share::guard_legacy(&paths, None).await?;
     match ask(&paths, Request::Unexpose { port, expect: None }, false, Report::Text).await? {
         Answer::Response(resp) => {
             let status = expect_status(resp)?;

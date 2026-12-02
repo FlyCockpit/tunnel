@@ -262,7 +262,12 @@ fn close_end(reason: CloseReason) -> End {
 /// is a server-opened data stream.
 async fn drive_session(daemon: Arc<Daemon>, mut session: mux::Session, generation: u64) {
     while let Some(stream) = session.next().await {
-        tokio::spawn(handle_data_stream(daemon.clone(), stream, generation));
+        let guard = daemon.visitor();
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            handle_data_stream(daemon.clone(), stream, generation).await;
+        });
     }
     debug!("yamux session ended");
 }

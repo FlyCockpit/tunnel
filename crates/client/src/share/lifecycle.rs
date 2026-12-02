@@ -10,11 +10,49 @@ use std::time::{Duration, Instant};
 pub(super) async fn unshare_selected(paths: &Paths, shared: &Shared, mut ports: Vec<u16>) -> anyhow::Result<i32> {
     ports.sort_unstable();
     ports.dedup();
-    let _operation = super::registry::operation_lock(paths).await?;
+    let reservation = crate::registry::Reservation::for_share(paths, shared).await?;
+    let destination = reservation.as_ref().map(|r| r.prepare(&Paths::resolve()?, ports.is_empty())).transpose()?;
+    let paths = destination.as_ref().unwrap_or(paths);
+    let _operation = if reservation.is_none() && paths.dir.exists() {
+        Some(super::registry::operation_lock(paths).await?)
+    } else {
+        None
+    };
+    let current = load_shared(paths).unwrap_or_else(|| shared.clone());
+    let shared = &current;
     if !ports.is_empty() {
+        // Removing the entire known port set is deletion. Persist its mark
+        // before any Unexpose/Stop can remove the last exposure.
+        if !shared.ports.is_empty()
+            && shared.ports.iter().all(|p| ports.contains(p))
+            && ports.iter().all(|p| shared.ports.contains(p))
+        {
+            return Ok(i32::from(!unshare_tunnel_locked(paths, shared, Login::load(), false).await));
+        }
         // Talk to a running daemon only: unsharing never restarts one.
-        let Ok(mut stream) = tokio::net::UnixStream::connect(&paths.socket).await else {
-            bail!("the tunnel daemon is not running; `tunnel unshare` (no ports) deletes the shared tunnel");
+        let mut stream = match mutation_access(paths).await? {
+            Ok(stream) => stream,
+            Err(offline) => {
+                let mut record = load_shared(paths).unwrap_or_else(|| shared.clone());
+                anyhow::ensure!(!record.ending, "share deletion is pending; retry unshare without ports");
+                for port in &ports {
+                    anyhow::ensure!(record.ports.contains(port), "port {port} is not exposed");
+                }
+                record.ports.retain(|p| !ports.contains(p));
+                if record.ports.is_empty() {
+                    drop(offline);
+                    return Ok(i32::from(!unshare_tunnel_locked(paths, shared, Login::load(), false).await));
+                }
+                if let Some(mut state) = Persisted::load(&paths.state_file)
+                    && persisted_share_token(shared, Some(state.clone())).is_some()
+                {
+                    state.ports = record.ports.clone();
+                    state.save(&paths.state_file)?;
+                }
+                super::registry::save_shared(paths, &record).await?;
+                println!("{} port(s) still shared on {}", record.ports.len(), terminal_text(&record.tunnel_id));
+                return Ok(0);
+            }
         };
         require_expect_support(&mut stream).await?;
         let expect = Some(expect_for(shared));
@@ -45,18 +83,18 @@ pub(super) async fn unshare_selected(paths: &Paths, shared: &Shared, mut ports: 
                 }
             }
         }
+        if let Some(mut record) = load_shared(paths)
+            && let Some(state) = Persisted::load(&paths.state_file)
+        {
+            record.ports = state.ports;
+            super::registry::save_shared(paths, &record).await?;
+        }
         // Down to no ports: the tunnel goes, even if a later port failed.
         if left != Some(0) {
             return match failed {
                 Some(e) => Err(e),
                 None => {
                     let n = left.unwrap_or_default();
-                    if let Some(mut record) = load_shared(paths)
-                        && let Some(state) = Persisted::load(&paths.state_file)
-                    {
-                        record.ports = state.ports;
-                        super::registry::save_shared(paths, &record)?;
-                    }
                     println!(
                         "{n} port(s) still shared on {}; `tunnel unshare {}` stops all of them",
                         terminal_text(&shared.tunnel_id),
@@ -74,6 +112,25 @@ pub(super) async fn unshare_selected(paths: &Paths, shared: &Shared, mut ports: 
     }
     let deleted = unshare_tunnel_locked(paths, shared, Login::load(), false).await;
     Ok(if deleted { 0 } else { 1 })
+}
+
+/// A missing socket alone does not establish an offline daemon. Keep its lock
+/// for the entire offline mutation, or wait for the starting daemon's IPC.
+async fn mutation_access(paths: &Paths) -> anyhow::Result<Result<tokio::net::UnixStream, crate::storage::Lock>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(stream) = tokio::net::UnixStream::connect(&paths.socket).await {
+            return Ok(Ok(stream));
+        }
+        if let Some(lock) = crate::daemon::lock_daemon(paths)? {
+            return Ok(Err(lock));
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "daemon is starting but IPC is unavailable; no ports changed; retry unshare"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub(super) fn expect_for(shared: &Shared) -> Expect {
@@ -98,16 +155,25 @@ pub(super) async fn unshare_tunnel(
     login: anyhow::Result<Option<Login>>,
     quiet: bool,
 ) -> bool {
-    // Every cleanup, including signals and failed setup, serializes with --to.
-    let _operation = match super::registry::operation_lock(paths).await {
-        Ok(lock) => Some(lock),
-        Err(_) if !paths.dir.exists() => None,
+    let reserved = async {
+        let reservation = crate::registry::Reservation::for_share(paths, shared).await?;
+        let destination = reservation.as_ref().map(|r| r.prepare(&Paths::resolve()?, true)).transpose()?;
+        let paths = destination.as_ref().unwrap_or(paths);
+        let _operation = if reservation.is_none() && paths.dir.exists() {
+            Some(super::registry::operation_lock(paths).await?)
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>(unshare_tunnel_locked(paths, shared, login, quiet).await)
+    }
+    .await;
+    match reserved {
+        Ok(deleted) => deleted,
         Err(e) => {
-            eprintln!("tunnel: could not lock share for deletion: {}", terminal_text(&format!("{e:#}")));
-            return false;
+            eprintln!("tunnel: could not reserve share for deletion: {}", terminal_text(&format!("{e:#}")));
+            false
         }
-    };
-    unshare_tunnel_locked(paths, shared, login, quiet).await
+    }
 }
 
 async fn unshare_tunnel_locked(
@@ -117,8 +183,11 @@ async fn unshare_tunnel_locked(
     quiet: bool,
 ) -> bool {
     // Mark first so crash recovery cannot resurrect a share while its Stop is in flight.
-    if let Err(e) = super::registry::mark_ending(paths, &shared.tunnel_id) {
-        eprintln!("tunnel: could not mark share for deletion: {}", terminal_text(&format!("{e:#}")));
+    if let Err(e) = super::registry::mark_ending(paths, &shared.tunnel_id).await {
+        eprintln!(
+            "tunnel: could not durably mark share for deletion; no daemon stopped: {}",
+            terminal_text(&format!("{e:#}"))
+        );
         return false;
     }
     let say = |line: String| if quiet { eprintln!("{line}") } else { println!("{line}") };
@@ -160,6 +229,7 @@ async fn unshare_tunnel_locked(
     }
     let deleted = delete_shared_with_login(paths, shared.clone(), login).await;
     if deleted {
+        remove_folder(paths, &shared.tunnel_id).await;
         say(format!("unshared {}", terminal_text(&shared.tunnel_id)));
     }
     deleted
@@ -180,7 +250,10 @@ pub(super) async fn delete_shared_with_login(
     .await;
     match result {
         Ok(()) => {
-            forget_shared_if(paths, &shared.tunnel_id);
+            if let Err(e) = forget_shared_if(paths, &shared.tunnel_id).await {
+                eprintln!("tunnel: server deletion succeeded, but local cleanup failed: {e:#}");
+                return false;
+            }
             true
         }
         Err(e) => {
@@ -221,9 +294,6 @@ pub async fn unshare(args: Vec<String>, all: bool) -> anyhow::Result<i32> {
         super::registry::resolve(&root, target.as_deref()).await?
     };
     let code = unshare_selected(&entry.paths, &entry.record, ports).await?;
-    if !entry.legacy {
-        remove_folder(&entry.paths, code == 0 && load_shared(&entry.paths).is_none()).await;
-    }
     Ok(code)
 }
 
@@ -263,9 +333,6 @@ pub(super) async fn unshare_all(entries: Vec<super::registry::Entry>, login: any
     };
     for entry in entries {
         let deleted = unshare_tunnel(&entry.paths, &entry.record, Ok(login.clone()), false).await;
-        if !entry.legacy {
-            remove_folder(&entry.paths, deleted).await;
-        }
         failed |= !deleted;
     }
     i32::from(failed)
@@ -273,14 +340,18 @@ pub(super) async fn unshare_all(entries: Vec<super::registry::Entry>, login: any
 
 /// Wait for Stop to release the daemon lock before unlinking its directory.
 /// Removing a held lock would let another process start on a different inode.
-pub(super) async fn remove_folder(paths: &Paths, deleted: bool) {
-    if !deleted || !paths.is_share() {
+async fn remove_folder(paths: &Paths, id: &str) {
+    // Legacy root records share their directory with unrelated runtime state.
+    if !paths.is_share() || !paths.is_folder_of(id) {
         return;
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match crate::daemon::lock_daemon(paths) {
             Ok(Some(_lock)) => {
+                if paths.state_file.exists() || paths.dir.join("share.json").exists() {
+                    return;
+                }
                 let _ = std::fs::remove_dir_all(&paths.dir);
                 return;
             }

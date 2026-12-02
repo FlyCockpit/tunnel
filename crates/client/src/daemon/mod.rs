@@ -2,10 +2,9 @@
 //! state the tunnel session (`session`) and the local ICE endpoint (`endpoint`) use; both are the daemon's own.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,7 +20,9 @@ use tunnel_protocol::{ClientMsg, EXIT_REPLACED, EXIT_REVOKED, IceConfig, read_js
 use crate::ice;
 use crate::ipc::{ConnState, Expect, PortStatus, Request, Response, Status, host_for};
 use crate::paths::{self, ENV_SERVER, ENV_TOKEN, Paths, env_nonempty, terminal_text};
+use crate::registry::Registry;
 use crate::state::{Persisted, normalize_server, resolve_server, write_atomic};
+use crate::storage::Lock;
 
 mod endpoint;
 mod session;
@@ -84,6 +85,17 @@ pub struct Daemon {
     /// Signalled when the token or server changes: drop the connection now.
     reconnect: Notify,
     next_id: AtomicU64,
+    active_streams: AtomicU64,
+    /// The share's registry record, if it has one.
+    record: Option<PathBuf>,
+}
+
+/// Keeps a visitor counted until its task completes or is cancelled.
+struct Visitor(Arc<Daemon>);
+impl Drop for Visitor {
+    fn drop(&mut self) {
+        self.0.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub fn lock_poisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -98,8 +110,10 @@ impl Daemon {
         ice_port: u16,
         ice_http: bool,
         persisted: Persisted,
+        record: Option<PathBuf>,
     ) -> Self {
         Self {
+            record,
             paths,
             ice_file,
             ice_token,
@@ -117,7 +131,13 @@ impl Daemon {
             conn: watch::channel(ConnState::Connecting).0,
             reconnect: Notify::new(),
             next_id: AtomicU64::new(1),
+            active_streams: AtomicU64::new(0),
         }
+    }
+
+    fn visitor(self: &Arc<Self>) -> Visitor {
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        Visitor(self.clone())
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -223,6 +243,12 @@ impl Daemon {
             g.ice = None;
             g.last_error = Some(why.to_string());
             self.save(&g);
+            if state == ConnState::Replaced
+                && let Some(record) = &self.record
+                && let Err(e) = Registry::daemon_holds(record, &g.persisted, false)
+            {
+                warn!(error = %format!("{e:#}"), "could not record that the share was replaced");
+            }
         }
         self.set_conn(state);
         if state == ConnState::Revoked {
@@ -316,6 +342,7 @@ impl Daemon {
         let g = self.lock();
         let template = g.persisted.host_template.clone();
         Status {
+            active_streams: self.active_streams.load(Ordering::Acquire),
             state,
             tunnel_id: g.persisted.tunnel_id.clone(),
             ports: g
@@ -585,10 +612,12 @@ pub async fn run(share: bool) -> anyhow::Result<()> {
         Err(_) if share && !paths.dir.exists() => return Ok(()),
         result => result?,
     };
-    let Some(_lock) = lock else {
+    let Some(lock) = lock else {
         info!("another daemon holds the lock; exiting");
         return Ok(());
     };
+    // Under the lock: a supervisor drops an earlier daemon's exit status.
+    record_start(&lock).context("writing the daemon lock file")?;
     if share && !share_start_allowed(&paths) {
         info!("share was removed or is ending; exiting");
         return Ok(());
@@ -599,12 +628,17 @@ pub async fn run(share: bool) -> anyhow::Result<()> {
     let mut persisted = Persisted::load_strict(&paths.state_file)
         .with_context(|| format!("{}; `tunnel stop` removes it", paths.state_file.display()))?
         .unwrap_or_default();
+    let saved = persisted.clone();
     if let Some(token) = paths::env_token()?.filter(|t| *t != persisted.token) {
         // A different token is a different tunnel: start clean.
         persisted = Persisted { token, ..Persisted::default() };
     }
     if persisted.token.is_empty() {
         bail!("no tunnel token: set {ENV_TOKEN}");
+    }
+    if !share && let Some(id) = root_share_owning(&paths, &[&saved, &persisted]) {
+        // Only its share commands may start it: they keep its record in step.
+        bail!("the saved tunnel belongs to share {}; use `tunnel share --to` or `tunnel unshare`", terminal_text(&id));
     }
     if let Some(target) = paths::env_target()? {
         persisted.target = Some(target);
@@ -617,6 +651,12 @@ pub async fn run(share: bool) -> anyhow::Result<()> {
     persisted.replaced = false;
     persisted.server = resolve_server(env_nonempty(ENV_SERVER).as_deref(), Some(persisted.server.as_str()))?;
     persisted.save(&paths.state_file).context("writing state file")?;
+    let record = std::env::var_os(paths::ENV_SHARE_RECORD).filter(|_| share).map(PathBuf::from);
+    if let Some(record) = &record
+        && let Err(e) = Registry::daemon_holds(record, &persisted, true)
+    {
+        warn!(error = %format!("{e:#}"), "could not update the share's record");
+    }
 
     match fs::remove_file(&paths.socket) {
         Ok(()) => {}
@@ -645,7 +685,7 @@ pub async fn run(share: bool) -> anyhow::Result<()> {
         let _ = fs::remove_file(&paths.socket);
         return Ok(());
     }
-    let daemon = Arc::new(Daemon::new(paths, ice_file, ice_token, ice_port, ice_listener.is_some(), persisted));
+    let daemon = Arc::new(Daemon::new(paths, ice_file, ice_token, ice_port, ice_listener.is_some(), persisted, record));
     tokio::spawn(accept_ipc(daemon.clone(), listener));
     if let Some(ice_listener) = ice_listener {
         tokio::spawn(endpoint::serve_http(daemon.clone(), ice_listener, ice_port));
@@ -669,6 +709,24 @@ fn share_start_allowed(paths: &Paths) -> bool {
         .is_some_and(|record| !record.ending)
 }
 
+/// The share a 1.0 root record names, if one of `states` is its.
+fn root_share_owning(paths: &Paths, states: &[&Persisted]) -> Option<String> {
+    let bytes = crate::storage::read(&paths.dir.join("share.json"), 128 * 1024).ok()??;
+    let shared: crate::registry::Shared = serde_json::from_slice(&bytes).ok()?;
+    states.iter().any(|state| shared.owns(state)).then_some(shared.tunnel_id)
+}
+
+/// Every daemon start leaves its own id in daemon.lock (never unlinked while
+/// held), whoever made it: the supervisor's id for its children, else a random one.
+fn record_start(lock: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let id = env_nonempty(paths::ENV_START_ID)
+        .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| format!("{:016x}", rand::random::<u64>()));
+    lock.write_all_at(id.as_bytes(), 0)?;
+    lock.set_len(16)
+}
+
 /// The daemon holds the tunnel token in memory: keep other processes of the
 /// same user from reading it through ptrace or `/proc/<pid>/mem` and
 /// `environ`, and from core dumps (Linux).
@@ -683,20 +741,8 @@ fn harden_process() {
 }
 
 /// One daemon per state dir; held for the process lifetime.
-pub(crate) fn lock_daemon(paths: &Paths) -> anyhow::Result<Option<File>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&paths.lock_file)
-        .with_context(|| format!("opening {}", paths.lock_file.display()))?;
-    // SAFETY: the fd is valid for the lifetime of `file`.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
-    }
-    let err = io::Error::last_os_error();
-    if err.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(err).context("locking daemon lock file") }
+pub(crate) fn lock_daemon(paths: &Paths) -> anyhow::Result<Option<Lock>> {
+    crate::storage::lock(&paths.lock_file, false).with_context(|| format!("locking {}", paths.lock_file.display()))
 }
 
 async fn accept_ipc(daemon: Arc<Daemon>, listener: UnixListener) {
@@ -758,6 +804,7 @@ mod tests {
                 ports: vec![3000],
                 ..Persisted::default()
             },
+            None,
         );
         let target = daemon.target();
         let response = daemon
@@ -826,7 +873,7 @@ mod tests {
                 ports,
                 ..Persisted::default()
             };
-            let daemon = Arc::new(Daemon::new(paths, dir.join("ice.json"), String::new(), 0, false, persisted));
+            let daemon = Arc::new(Daemon::new(paths, dir.join("ice.json"), String::new(), 0, false, persisted, None));
             Self { daemon, dir }
         }
 
@@ -859,6 +906,27 @@ mod tests {
     fn reply(link: &Link, id: u64, ok: bool, ice: Option<IceConfig>) {
         let tx = lock_poisoned(&link.pending).remove(&id).unwrap();
         assert!(tx.send(Reply { ok, error: (!ok).then(|| "rejected".into()), ice }).is_ok());
+    }
+
+    #[tokio::test]
+    async fn visitor_guard_counts_queued_completed_and_cancelled_tasks() {
+        let f = Fixture::new(vec![3000]);
+        let daemon = f.daemon.clone();
+        let queued = daemon.visitor();
+        assert_eq!(daemon.status().active_streams, 1);
+        let other = daemon.visitor();
+        assert_eq!(daemon.status().active_streams, 2);
+        drop(other);
+        let task = tokio::spawn(async move {
+            let _visitor = queued;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(daemon.status().active_streams, 0);
+        let visitor = daemon.visitor();
+        tokio::spawn(async move { drop(visitor) }).await.unwrap();
+        assert_eq!(daemon.status().active_streams, 0);
     }
 
     #[test]

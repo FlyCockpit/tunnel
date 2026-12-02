@@ -36,10 +36,22 @@ pub async fn link(
         bail!("logged in to a different API; log in to the share's original API");
     }
     let report = if out.json { Report::Stderr } else { Report::Text };
-    let status = match ask(&paths, Request::Status, false, report).await? {
-        Answer::Response(Response::Status { status }) => status,
-        Answer::Exit(code) => return Ok(code),
-        _ => bail!("the tunnel daemon is not running; run `tunnel share <PORT>`"),
+    let status = if !paths.state_file.exists() && tokio::net::UnixStream::connect(&paths.socket).await.is_err() {
+        Status::from_persisted(
+            &Persisted {
+                tunnel_id: Some(shared.tunnel_id.clone()),
+                ports: shared.ports.clone(),
+                target: shared.target,
+                ..Default::default()
+            },
+            crate::ipc::ConnState::Stopped,
+        )
+    } else {
+        match ask(&paths, Request::Status, false, report).await? {
+            Answer::Response(Response::Status { status }) => status,
+            Answer::Exit(code) => return Ok(code),
+            _ => bail!("the tunnel daemon is not running; run `tunnel share <PORT>`"),
+        }
     };
     require_link_tunnel(&status, &shared, &paths)?;
     let port = match port.or_else(|| status.ports.first().map(|p| p.port)) {

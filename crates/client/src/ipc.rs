@@ -16,8 +16,8 @@ use tunnel_protocol::{EXIT_REPLACED, EXIT_REVOKED, IceConfig, read_json_line, wr
 
 use crate::login::AccessInfo;
 use crate::paths::{
-    ENV_ICE_FILE, ENV_SERVER, ENV_STATE_DIR, ENV_TARGET, ENV_TOKEN, Paths, env_nonempty, env_token,
-    validate_tunnel_token,
+    ENV_ICE_FILE, ENV_SERVER, ENV_SHARE_RECORD, ENV_START_ID, ENV_STATE_DIR, ENV_TARGET, ENV_TOKEN, Paths,
+    env_nonempty, env_token, validate_tunnel_token,
 };
 use crate::state::{Persisted, resolve_server};
 
@@ -113,6 +113,9 @@ impl ConnState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
+    /// Open visitor streams, including streams still connecting to the origin.
+    #[serde(default)]
+    pub active_streams: u64,
     pub state: ConnState,
     pub tunnel_id: Option<String>,
     pub host_template: Option<String>,
@@ -130,7 +133,7 @@ pub struct Status {
 
 /// Reported in `Status.features`. `target`: honours `Expose.target`;
 /// `expect`: honours `Stop.expect` and `Unexpose.expect`.
-pub const DAEMON_FEATURES: &[&str] = &["target", "expect"];
+pub const DAEMON_FEATURES: &[&str] = &["target", "expect", "active_streams"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortStatus {
@@ -155,6 +158,7 @@ pub fn login_url(host: &str) -> Option<String> {
 impl Status {
     pub fn stopped() -> Self {
         Self {
+            active_streams: 0,
             state: ConnState::Stopped,
             tunnel_id: None,
             host_template: None,
@@ -169,6 +173,7 @@ impl Status {
     /// Status of a tunnel whose daemon is gone (revoked or replaced).
     pub fn from_persisted(p: &Persisted, state: ConnState) -> Self {
         Self {
+            active_streams: 0,
             state,
             tunnel_id: p.tunnel_id.clone(),
             host_template: p.host_template.clone(),
@@ -314,6 +319,28 @@ pub async fn ensure_daemon(
     server: Option<&str>,
     target: Option<&str>,
 ) -> anyhow::Result<Reach> {
+    if let Some(token) = token {
+        validate_tunnel_token(token)?;
+    }
+    if let Ok(stream) = UnixStream::connect(&paths.socket).await {
+        return Ok(Reach::Running(stream));
+    }
+    let reservation = crate::registry::Reservation::for_paths(paths).await?;
+    let destination = match &reservation {
+        Some(reservation) => reservation.prepare(&Paths::resolve()?, false)?,
+        None => paths.clone(),
+    };
+    ensure_daemon_reserved(&destination, takeover, token, server, target).await
+}
+
+/// The caller owns the background share reservation and operation lock.
+async fn ensure_daemon_reserved(
+    paths: &Paths,
+    takeover: bool,
+    token: Option<&str>,
+    server: Option<&str>,
+    target: Option<&str>,
+) -> anyhow::Result<Reach> {
     let env_token = daemon_token(token, if paths.is_share() { Ok(None) } else { env_token() })?;
     if let Ok(stream) = UnixStream::connect(&paths.socket).await {
         return Ok(Reach::Running(stream));
@@ -410,8 +437,11 @@ fn spawn_daemon(
     cmd.arg("daemon").arg("--state-dir").arg(&paths.dir);
     if paths.is_share() {
         cmd.arg("--share-daemon");
-        for name in [ENV_TOKEN, ENV_TARGET, ENV_STATE_DIR, ENV_SERVER, ENV_ICE_FILE] {
+        for name in [ENV_TOKEN, ENV_TARGET, ENV_STATE_DIR, ENV_SERVER, ENV_ICE_FILE, ENV_START_ID, ENV_SHARE_RECORD] {
             cmd.env_remove(name);
+        }
+        if let Some(record) = crate::registry::Registry::record_for(paths) {
+            cmd.env(ENV_SHARE_RECORD, record);
         }
     }
     if let Some(target) = target {
@@ -497,11 +527,35 @@ pub(crate) enum Report {
 }
 
 pub(crate) async fn ask(paths: &Paths, req: Request, takeover: bool, report: Report) -> anyhow::Result<Answer> {
+    ask_reserved(paths, req, takeover, report, None).await
+}
+
+pub(crate) async fn ask_reserved(
+    paths: &Paths,
+    req: Request,
+    takeover: bool,
+    report: Report,
+    reservation: Option<&crate::registry::Reservation>,
+) -> anyhow::Result<Answer> {
+    // Initial background exposure can follow a supervisor handoff. Reserve its
+    // mutation too, even if IPC is already available at the selected location.
+    let owned = if reservation.is_none() && matches!(&req, Request::Expose { .. } | Request::Unexpose { .. }) {
+        crate::registry::Reservation::for_paths(paths).await?
+    } else {
+        None
+    };
+    let destination = owned.as_ref().map(|r| r.prepare(&Paths::resolve()?, false)).transpose()?;
+    let paths = destination.as_ref().unwrap_or(paths);
+    let reservation = reservation.or(owned.as_ref());
     let (token, server, target) = match &req {
         Request::Expose { token, server, target, .. } => (token.as_deref(), server.as_deref(), target.as_deref()),
         _ => (None, None, None),
     };
-    let reach = ensure_daemon(paths, takeover, token, server, target).await?;
+    let reach = if reservation.is_some() {
+        ensure_daemon_reserved(paths, takeover, token, server, target).await?
+    } else {
+        ensure_daemon(paths, takeover, token, server, target).await?
+    };
     let reach = match (reach, target) {
         (Reach::Running(mut stream), Some(_)) => {
             require_target_support(&mut stream).await?;
@@ -575,6 +629,7 @@ mod tests {
     #[test]
     fn status_json_names_mode_and_username_but_never_a_password() {
         let status = Status {
+            active_streams: 0,
             state: ConnState::Connected,
             tunnel_id: Some("ab12cd3efg".into()),
             host_template: Some("{port}-ab12cd3efg.p.example".into()),
