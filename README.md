@@ -868,7 +868,8 @@ development checks, contribution licensing and sign-off requirements.
 
 ## Security
 
-Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/FlyCockpit/tunnel/security/advisories/new).
+Report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/FlyCockpit/tunnel/security/advisories/new)
+or by email to security@flycockpit.app.
 See [SECURITY.md](SECURITY.md) for supported versions and scope.
 
 ## License
