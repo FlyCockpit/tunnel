@@ -16,6 +16,9 @@ concurrency:
 env:
   CARGO_BUILD_JOBS: '3'
   CARGO_TERM_COLOR: always
+  # aws-lc-rs: always compile the vendored AWS-LC and link it statically, never
+  # a copy found on the runner (needs only the C compiler; no CMake or NASM).
+  AWS_LC_SYS_USE_SYSTEM: '0'
 
 jobs:
   prepare:

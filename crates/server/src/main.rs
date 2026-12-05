@@ -29,6 +29,8 @@ mod services;
 mod sni;
 mod state;
 mod tls;
+#[cfg(test)]
+mod tls_provider_tests;
 mod tokens;
 mod traffic;
 mod turn_relay;
@@ -257,7 +259,10 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Before anything opens a TLS connection (ACME, DNS APIs, SMTP, the listener).
+    if let Err(e) = tunnel_protocol::tls::install_crypto_provider() {
+        anyhow::bail!("{e}");
+    }
 
     let cli = Cli::parse();
     let config = match cli.config {

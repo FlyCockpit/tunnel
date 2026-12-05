@@ -298,6 +298,25 @@ mod tests {
     use super::*;
     use base64::Engine;
 
+    #[tokio::test]
+    async fn acme_account_client_offers_hybrid_first() {
+        use tunnel_protocol::tls::testing::{assert_offers_hybrid_first, capture_client_hello};
+
+        tunnel_protocol::tls::install_crypto_provider().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory = format!("https://{}/directory", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_client_hello(listener));
+        let _ = Account::builder()
+            .unwrap()
+            .create(
+                &NewAccount { contact: &[], terms_of_service_agreed: true, only_return_existing: false },
+                directory,
+                None,
+            )
+            .await;
+        assert_offers_hybrid_first(&capture.await.unwrap());
+    }
+
     fn challenge(name: &str) -> RecordRef {
         RecordRef { name: name.into(), rtype: "TXT".into(), value: "test".into(), id: None }
     }

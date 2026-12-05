@@ -682,3 +682,29 @@ async fn an_own_certificate_due_for_replacement_still_lets_setup_continue() {
     assert!(ensure_certificate(&cfg).await.is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn fetch_ip_offers_hybrid_first() {
+    use tunnel_protocol::tls::testing::{assert_offers_hybrid_first, capture_client_hello};
+
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let capture = tokio::spawn(capture_client_hello(listener));
+    let _ = fetch_ip(&url, "127.0.0.1".parse().unwrap()).await;
+    assert_offers_hybrid_first(&capture.await.unwrap());
+}
+
+#[tokio::test]
+async fn self_test_client_offers_hybrid_first_in_production_and_staging() {
+    use tunnel_protocol::tls::testing::{assert_offers_hybrid_first, capture_client_hello};
+
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
+    for staging in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_client_hello(listener));
+        let _ = self_test_client(staging).unwrap().get(url).send().await;
+        assert_offers_hybrid_first(&capture.await.unwrap());
+    }
+}

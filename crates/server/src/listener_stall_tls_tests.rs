@@ -45,7 +45,7 @@ fn cert() -> Cert {
         std::process::id(),
         rand::random::<u64>()
     ));
-    let names = vec![PREVIEW.to_string()];
+    let names = vec![PREVIEW.to_string(), "turn.example.com".into()];
     let generated = rcgen::generate_simple_self_signed(names.clone()).unwrap();
     tls::write_cert_files(&dir, &generated.cert.pem(), &generated.signing_key.serialize_pem(), &names).unwrap();
     let store = tls::CertStore::new(dir.clone());
@@ -118,7 +118,7 @@ async fn visitor(p: &TlsPreview) -> (hyper::client::conn::http2::SendRequest<Bod
 async fn tls_connect(p: &TlsPreview) -> tokio_rustls::client::TlsStream<TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(p.cert.root.clone()).unwrap();
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ClientConfig::builder_with_provider(tunnel_protocol::tls::crypto_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -299,3 +299,6 @@ async fn on_the_wire_goaway_comes_right_after_the_stall_and_the_close_after_the_
     assert!(grace >= GRACE - Duration::from_millis(100) && grace < GRACE + Duration::from_secs(1), "{grace:?}");
     tokio::time::timeout(Duration::from_secs(1), p.ended.recv()).await.unwrap().unwrap();
 }
+
+#[path = "tls_negotiation_tests.rs"]
+mod negotiation_tests;

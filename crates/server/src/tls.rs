@@ -86,14 +86,22 @@ impl ResolvesServerCert for CertStore {
 }
 
 pub fn server_config(store: Arc<CertStore>) -> rustls::ServerConfig {
-    let mut config = rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(store);
+    let mut config = turn_server_config(store);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config
 }
 
-/// For TURN over TLS: the same certificate, no ALPN.
+/// For TURN over TLS: the same certificate, no ALPN. TLS 1.3 and 1.2 with
+/// the process provider's groups. rustls takes the first group in the
+/// client's order that it supports, so clients that list X25519MLKEM768
+/// first (current browsers, OpenSSL 3.5+, Go 1.24+, `tunnel`) get it; one
+/// that lists a classical group first gets that group without a retry.
 pub fn turn_server_config(store: Arc<CertStore>) -> rustls::ServerConfig {
-    rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(store)
+    rustls::ServerConfig::builder_with_provider(tunnel_protocol::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_no_client_auth()
+        .with_cert_resolver(store)
 }
 
 /// Pick up renewals written by the renewal task or `cert renew` (another process).
@@ -246,7 +254,9 @@ fn load_files(dir: &Path) -> anyhow::Result<LoadedFiles> {
         })
         .unwrap_or_default();
 
-    let key = rustls::crypto::ring::sign::any_supported_type(&key)
+    let key = tunnel_protocol::tls::crypto_provider()
+        .key_provider
+        .load_private_key(key)
         .map_err(|e| anyhow::anyhow!("unsupported private key in {}: {e}", dir.display()))?;
     let certified = CertifiedKey::new(chain, key);
     match certified.keys_match() {

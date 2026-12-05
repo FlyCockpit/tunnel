@@ -608,7 +608,7 @@ async fn persistent_cli_tolerates_missing_home_unusable_registry_and_service_ins
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistent_unshare_gone_registry_only_share_needs_no_folder() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let server = server::Server::start().await;
     let machine = Machine::new(&server.api, &server.ws);
     for last_port in [false, true] {

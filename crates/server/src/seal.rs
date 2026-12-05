@@ -2,12 +2,12 @@
 //! secrets at rest (a database copy alone does not reveal them) and the
 //! per-session CSRF token.
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use rand::TryRng;
 use rand::rngs::SysRng;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use sha2::Sha256;
 
 pub fn totp_aad(user_id: &str) -> String {
@@ -79,6 +79,15 @@ mod tests {
         assert_eq!(Keys::new("test-secret-two").open(&sealed, "user:u1"), None);
         assert_ne!(sealed, keys.seal(b"JBSWY3DPEHPK3PXP", "user:u1"), "fresh nonce each time");
         assert_eq!(keys.open("garbage", "user:u1"), None);
+    }
+
+    /// A TOTP secret sealed before the switch from ring to aws-lc-rs (fixed
+    /// nonce 00..0b, computed independently) still opens.
+    #[test]
+    fn values_sealed_by_earlier_versions_still_open() {
+        let sealed = "AAECAwQFBgcICQoLTXO_GQPDCCw0OzIWQ8ioRIKhdsVagVd-5EBb9ct7Tqc";
+        let keys = Keys::new("test-secret-one");
+        assert_eq!(keys.open(sealed, &totp_aad("u1")).as_deref(), Some(&b"JBSWY3DPEHPK3PXP"[..]));
     }
 
     #[test]

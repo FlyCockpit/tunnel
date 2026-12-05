@@ -1324,8 +1324,8 @@ fn format_unix(secs: i64) -> String {
         .unwrap_or_else(|_| secs.to_string())
 }
 
-async fn self_test(cfg: &Config, mode: Mode) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder()
+fn self_test_client(staging: bool) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         // Preserve bundled Mozilla roots even when the host has no CA bundle.
         .tls_certs_only(
             webpki_root_certs::TLS_SERVER_ROOT_CERTS
@@ -1334,8 +1334,12 @@ async fn self_test(cfg: &Config, mode: Mode) -> anyhow::Result<()> {
         )
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .tls_danger_accept_invalid_certs(cfg.acme.staging)
-        .build()?;
+        .tls_danger_accept_invalid_certs(staging)
+        .build()?)
+}
+
+async fn self_test(cfg: &Config, mode: Mode) -> anyhow::Result<()> {
+    let client = self_test_client(cfg.acme.staging)?;
     let health = format!("https://{}/healthz", cfg.api_host);
     // A protected /healthz is a 404 without its token, which still proves TLS and routing.
     let want = if cfg.health_token_hash.is_some() { 404 } else { 200 };

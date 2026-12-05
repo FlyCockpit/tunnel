@@ -99,7 +99,7 @@ async fn records_list_skip_junk_prune_and_read_legacy() {
 #[tokio::test]
 async fn rollback_keeps_retry_marker_when_delete_fails() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
@@ -127,7 +127,7 @@ async fn rollback_keeps_retry_marker_when_delete_fails() {
 #[tokio::test]
 async fn unshare_all_continues_after_partial_failure_and_keeps_retry_record() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {

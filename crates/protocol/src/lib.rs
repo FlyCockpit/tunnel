@@ -16,6 +16,7 @@
 //!   to `127.0.0.1:<port>` (or `[::1]:<port>`).
 
 pub mod mux;
+pub mod tls;
 pub mod ws_bridge;
 
 use std::io;

@@ -60,7 +60,7 @@ WantedBy=default.target
     )
 }
 
-// ring uses compiled crypto code and bundled SQLite does not JIT, so neither
+// aws-lc-rs uses compiled crypto code and bundled SQLite does not JIT, so neither
 // needs writable executable mappings. The server uses Tokio sockets and DNS,
 // not interface enumeration, so AF_NETLINK is unnecessary. ACME and SQLite
 // retain write access to the data directory; serve never rewrites config.toml.

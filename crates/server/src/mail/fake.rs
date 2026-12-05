@@ -89,7 +89,7 @@ impl FakeSmtp {
         let root = CertificateDer::from(generated.cert.der().to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()));
         let tls = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            rustls::ServerConfig::builder_with_provider(tunnel_protocol::tls::crypto_provider())
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()

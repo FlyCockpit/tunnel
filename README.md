@@ -18,6 +18,7 @@ A sandbox or development machine with no public IP and only outbound 443 runs `t
 ## Features
 
 - **One binary server.** `tunnel-server` terminates its own TLS and issues Let's Encrypt certificates over DNS-01 (Cloudflare, Hetzner, DigitalOcean, Route53).
+- **Post-quantum TLS.** The server, the client and every outbound connection use rustls with aws-lc-rs and prefer hybrid X25519MLKEM768 key exchange, with X25519, P-256 and P-384 for peers that lack it.
 - **Access gate.** Each tunnel is link-only, password-protected or public, with a cookie gate on the zone host. Access links work in every mode.
 - **One outbound connection.** `tunnel` multiplexes every exposed port with Yamux over a single WSS connection.
 - **WebRTC.** A built-in STUN/TURN relay (no coturn), with ICE configuration injected into preview pages.
@@ -55,7 +56,10 @@ Running server setup without `sudo` selects rootless mode; use `sudo` for a syst
 
 ### Build from source
 
-Requires Rust 1.89+. The C toolchain is needed for `ring` and the bundled SQLite.
+Requires Rust 1.89+ and a C compiler: aws-lc-rs (TLS and the crypto for
+secrets at rest) and the bundled SQLite compile C code. CMake, NASM and clang
+are not needed on x86_64 and aarch64 Linux (glibc or musl) or macOS. Static musl builds need
+`musl-gcc` (`musl-tools` on Debian and Ubuntu), as the release workflow uses.
 
 ```sh
 cargo build --release -p tunnel-server

@@ -31,7 +31,10 @@ tokio-tungstenite = { version = "0.30.0", default-features = false }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# aws-lc-rs with hybrid post-quantum key exchange (X25519MLKEM768) preferred;
+# tunnel-protocol's `tls` module installs it as the one provider. Keep `ring`
+# out of every rustls user below (it has no ML-KEM).
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # reqwest 0.13 tls_certs_only needs full DER certificates, not trust anchors.
 webpki-root-certs = "1.0.11"
 tunnel-protocol = { path = "crates/protocol" }

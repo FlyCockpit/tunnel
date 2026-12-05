@@ -4,6 +4,18 @@ All notable changes to Tunnel are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Security
+
+- Prefer hybrid post-quantum key exchange (X25519MLKEM768) for TLS. The
+  server's listener (previews, web UI, API, `/v1/connect`, TURN over TLS), the
+  client's tunnel connection and login, and the server's ACME, DNS-provider,
+  setup and SMTP connections now use rustls with aws-lc-rs instead of ring.
+  They offer X25519MLKEM768 first and still accept X25519, P-256 and P-384,
+  so older clients, browsers and servers connect as before. Building from
+  source still needs only a C compiler (no CMake or NASM on Linux or macOS).
+
 ## 1.1.0 - 2026-12-02
 
 ### Added

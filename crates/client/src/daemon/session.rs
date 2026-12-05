@@ -14,8 +14,10 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 use tunnel_protocol::mux::{self, Stream as StreamHandle};
 use tunnel_protocol::{
@@ -134,13 +136,10 @@ async fn connect(
     }
 }
 
-async fn establish(
-    daemon: &Arc<Daemon>,
-    server: &str,
-    token: &str,
-    generation: u64,
-    connected_at: &mut Option<Instant>,
-) -> anyhow::Result<End> {
+type Dialed = Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), WsError>;
+
+/// The tunnel WebSocket dial; the request is built before the deadline starts.
+fn dial(server: &str, token: &str) -> anyhow::Result<impl Future<Output = Dialed>> {
     let url = format!("{server}{CONNECT_PATH}");
     let mut request = url.as_str().into_client_request().context("invalid tunnel server URL")?;
     let auth = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -149,7 +148,17 @@ async fn establish(
     // tungstenite never offers permessage-deflate, which the plan requires off.
     let config = WebSocketConfig::default().max_frame_size(Some(MAX_FRAME));
 
-    let dial = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
+    Ok(tokio_tungstenite::connect_async_with_config(request, Some(config), true))
+}
+
+async fn establish(
+    daemon: &Arc<Daemon>,
+    server: &str,
+    token: &str,
+    generation: u64,
+    connected_at: &mut Option<Instant>,
+) -> anyhow::Result<End> {
+    let dial = dial(server, token)?;
     let ws = match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
         Err(_) => bail!("timed out connecting to {server}"),
         Ok(Err(WsError::Http(resp))) if is_terminal(resp.status()) => {
@@ -387,6 +396,18 @@ async fn connect_local(port: u16, target: Option<std::net::IpAddr>) -> Option<Tc
 mod tests {
     use super::*;
     use tunnel_protocol::IceConfig;
+
+    #[tokio::test]
+    async fn wss_dial_offers_hybrid_first() {
+        use tunnel_protocol::tls::testing::{assert_offers_hybrid_first, capture_client_hello};
+
+        tunnel_protocol::tls::install_crypto_provider().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("wss://{}", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_client_hello(listener));
+        let _ = dial(&server, "test-token").unwrap().await;
+        assert_offers_hybrid_first(&capture.await.unwrap());
+    }
 
     #[test]
     fn ice_refresh_delay_tracks_short_ttls_and_bounds_long_or_expired_ones() {

@@ -219,8 +219,11 @@ fn main() {
     let cli = Cli::parse();
     let is_daemon = matches!(cli.cmd, Cmd::Daemon { .. } | Cmd::Service { command: service::Command::Run });
     init_tracing(is_daemon);
-    // Fails only if a provider is already installed, which is fine.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Before anything opens a TLS connection (login, the tunnel WebSocket).
+    if let Err(e) = tunnel_protocol::tls::install_crypto_provider() {
+        eprintln!("tunnel: {e}");
+        std::process::exit(2);
+    }
 
     if let Some(dir) = cli.state_dir
         && let Err(e) = paths::set_state_dir(dir)

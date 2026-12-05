@@ -344,6 +344,18 @@ pub async fn wait_for_txt(fqdn: &str, value: &str, timeout: Duration) -> anyhow:
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn dns_http_offers_hybrid_first() {
+        use tunnel_protocol::tls::testing::{assert_offers_hybrid_first, capture_client_hello};
+
+        tunnel_protocol::tls::install_crypto_provider().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_client_hello(listener));
+        let _ = http_client().unwrap().get(url).send().await;
+        assert_offers_hybrid_first(&capture.await.unwrap());
+    }
+
     #[test]
     fn user_agent_identifies_the_server() {
         assert_eq!(USER_AGENT, format!("tunnel-server/{}", env!("CARGO_PKG_VERSION")));

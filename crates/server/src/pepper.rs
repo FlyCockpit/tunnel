@@ -20,12 +20,12 @@
 
 use std::sync::Arc;
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use aws_lc_rs::hkdf;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::TryRng;
 use rand::rngs::SysRng;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::hkdf;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Purpose {
@@ -187,5 +187,18 @@ mod tests {
         assert_eq!(key.unwrap(&code.replacen("rc1:", "pw1:", 1), Purpose::User, "u1"), None);
         assert_eq!(key.unwrap(&stored.replacen("pw1:", "rc1:", 1), Purpose::Recovery, "u1"), None);
         assert_eq!(set.unwrap(&code, Purpose::Recovery, "u1").as_deref(), Some(hash.as_str()));
+    }
+
+    /// Values sealed before the switch from ring to aws-lc-rs (fixed nonce
+    /// 00..0b, computed independently) still open: the stored format is plain
+    /// HKDF-SHA256 + AES-256-GCM, whatever library computes it.
+    #[test]
+    fn values_sealed_by_earlier_versions_still_open() {
+        let key = Pepper::new("public test fixture one");
+        assert_eq!(key.id(), "6e2ad5c080f044ab");
+        let pw = "pw1:6e2ad5c080f044ab:AAECAwQFBgcICQoLr8QqpA0i53qi7nwnwcXlfDjWkX44V1D-nmog2-kyzY5nuA";
+        assert_eq!(key.unwrap(pw, Purpose::User, "u1").as_deref(), Some("$argon2id$v=19$kat"));
+        let rc = "rc1:6e2ad5c080f044ab:AAECAwQFBgcICQoL_dnanAV2MIu5qXbZWGLNl-bXNZK26GqSpTLB-Eps3CgVxkF_a1Vb9feDR6BShvD7kFMFD7nILwms1_XQs9jrdMrIOEsxLsGIQbGdVLHhfUc";
+        assert_eq!(key.unwrap(rc, Purpose::Recovery, "u1").as_deref(), Some("0".repeat(64).as_str()));
     }
 }

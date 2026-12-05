@@ -154,7 +154,7 @@ async fn create_remote(server: &server::Server, name: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_root_share_is_managed_in_place_and_preserves_a_different_root_tunnel() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let server = server::Server::start().await;
     let machine = Machine::new(&server.api, &server.ws);
     let legacy = create_remote(&server, "legacy").await;

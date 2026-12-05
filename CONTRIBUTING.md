@@ -62,8 +62,8 @@ By making a contribution to this project, I certify that:
 
 ## Development setup
 
-Install Rust 1.89 or later (edition 2024), a C toolchain for ring and bundled
-SQLite, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
+Install Rust 1.89 or later (edition 2024), a C compiler for aws-lc-rs and
+bundled SQLite, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
 The [README](README.md#installation) covers building and server setup.
 
 The workspace contains `tunnel-protocol` in `crates/protocol`,

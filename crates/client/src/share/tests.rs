@@ -171,7 +171,7 @@ fn test_login(api: String) -> anyhow::Result<Option<Login>> {
 
 #[tokio::test]
 async fn unshare_deletes_the_tunnel_and_stops_only_its_own_daemon() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     for (daemon_serves, expect, stopped) in [("shared", true, 1), ("other", true, 0), ("shared", false, 0)] {
         let paths = test_paths("unshare");
         let stops = status_daemon(&paths, daemon_serves, expect).await;
@@ -189,7 +189,7 @@ async fn unshare_deletes_the_tunnel_and_stops_only_its_own_daemon() {
 async fn unshare_stops_the_daemon_before_deleting_the_tunnel() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     use tunnel_protocol::{read_json_line, write_json_line};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let paths = test_paths("unshare-order");
     let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped_after_delete = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -232,7 +232,7 @@ async fn unshare_stops_the_daemon_before_deleting_the_tunnel() {
 
 #[tokio::test]
 async fn unshare_waits_for_an_exiting_daemon_before_removing_its_state() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let paths = test_paths("unshare-exiting");
     let (api, peer) = api_204().await;
     let shared = save_shared(&paths, "shared", &api);
@@ -253,7 +253,7 @@ async fn unshare_waits_for_an_exiting_daemon_before_removing_its_state() {
 
 #[tokio::test]
 async fn unshare_keeps_a_newer_share_and_state_that_is_not_its_own() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     let paths = test_paths("unshare-newer");
     let (api, peer) = api_204().await;
     let old =
@@ -460,7 +460,7 @@ async fn failed_shared_deletion_keeps_retry_state() {
 
 #[tokio::test]
 async fn shared_deletion_api_error_keeps_state_and_success_removes_it() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

@@ -553,6 +553,18 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
 
+    #[tokio::test]
+    async fn login_http_offers_hybrid_first() {
+        use tunnel_protocol::tls::testing::{assert_offers_hybrid_first, capture_client_hello};
+
+        tunnel_protocol::tls::install_crypto_provider().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_client_hello(listener));
+        let _ = super::http().unwrap().get(url).send().await;
+        assert_offers_hybrid_first(&capture.await.unwrap());
+    }
+
     #[test]
     fn names_are_trimmed_bounded_and_printable() {
         assert_eq!(parse_name("  Checkout redesign ").unwrap(), "Checkout redesign");
@@ -637,7 +649,7 @@ mod logout_tests {
 
     #[tokio::test]
     async fn logout_revokes_login_with_its_token_and_handles_server_answers() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        tunnel_protocol::tls::install_crypto_provider().unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for (status, expected) in [
@@ -692,7 +704,7 @@ mod logout_tests {
 
     #[tokio::test]
     async fn unreachable_logout_returns_a_local_cleanup_outcome() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        tunnel_protocol::tls::install_crypto_provider().unwrap();
         let login = Login {
             name: "offline".into(),
             api: "http://127.0.0.1:0".into(),

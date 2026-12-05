@@ -335,9 +335,9 @@ fn client_config(roots: &[CertificateDer<'static>]) -> Arc<rustls::ClientConfig>
     let mut store = rustls::RootCertStore::empty();
     store.add_parsable_certificates(roots.iter().cloned());
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(tunnel_protocol::tls::crypto_provider())
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default TLS versions")
+            .expect("aws-lc-rs supports the default TLS versions")
             .with_root_certificates(store)
             .with_no_client_auth(),
     )
@@ -395,3 +395,7 @@ impl tokio::io::AsyncWrite for TlsStream {
         std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tls_tests.rs"]
+mod tls_tests;

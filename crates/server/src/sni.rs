@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn real_rustls_client_hello() {
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = tunnel_protocol::tls::crypto_provider();
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -236,6 +236,9 @@ mod tests {
         let mut out = Vec::new();
         conn.write_tls(&mut out).unwrap();
         assert_eq!(parse(&out), Some(SniPeek::Sni("turn.example.com".into())));
+        assert!(out.len() > 1216, "a hybrid ClientHello carries a 1216-byte key share");
+        let offer = tunnel_protocol::tls::testing::parse_client_hello(&out);
+        tunnel_protocol::tls::testing::assert_offers_hybrid_first(&offer);
     }
 
     #[tokio::test]
