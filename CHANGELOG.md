@@ -11,6 +11,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Reassemble TLS ClientHello messages fragmented across multiple TLS records
   during SNI inspection on `:443`, so large hybrid post-quantum ClientHellos
   (X25519MLKEM768) still route TURN-over-TLS and HTTPS reliably.
+- Resolve explicit `tunnel ice --share <id|name>` targets before falling back to
+  a running `expose` or 1.0 legacy root daemon.
+- Persist `replaced` explicitly for adopted 1.0 shares and refuse to resurrect
+  an unconfirmed pre-1.1 share if its runtime state disappears before a 1.1
+  process observes it.
+- Avoid a redundant immediate `/ui/api/session` refresh when the Account page
+  mounts straight from a fresh startup, recovery, or sign-in lookup.
 
 ### Security
 

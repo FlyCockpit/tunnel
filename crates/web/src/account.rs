@@ -32,8 +32,10 @@ pub fn Account() -> impl IntoView {
     let setup = RwSignal::new(None::<Value>);
     let recovery = RwSignal::new(None::<Vec<String>>);
     let sessions = RwSignal::new(Vec::<SessionRow>::new());
-    // The session carries this month's traffic: fetch it fresh on every visit.
-    spawn_local(async move { refresh_session().await });
+    // The session carries this month's traffic: fetch it fresh on every visit,
+    // unless this mount came straight from a fresh session answer (cold load,
+    // startup recovery, or auth change).
+    spawn_local(async move { crate::session::refresh_for_visit().await });
     let load_sessions = move || {
         spawn_local(async move {
             if let Ok(v) = api::get("/ui/api/account/sessions").await {

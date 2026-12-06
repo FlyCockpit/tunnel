@@ -32,6 +32,14 @@ struct Lookups {
     retry_at: f64,
     /// A sign-out waits for a lookup to bring this page a token.
     sign_out_waits: bool,
+    /// Route path for which an auth-changing answer just landed; consumed once
+    /// by a page-visit refresh so cold/recovered Account mounts do not re-fetch.
+    fresh_for_path: Option<String>,
+}
+
+/// Identity tuple matching `main.rs`'s `auth` Memo.
+fn auth_key(session: Option<&SessionInfo>) -> Option<(Option<(String, String)>, bool)> {
+    session.map(|s| (s.user.as_ref().map(|u| (u.id.clone(), u.role.clone())), s.pending))
 }
 
 /// How a lookup ended.
@@ -52,6 +60,7 @@ impl Lookups {
         self.generation += 1;
         self.retry_at = 0.0;
         self.sign_out_waits = false;
+        self.fresh_for_path = None;
     }
 
     /// A sign-out waits for the next answer (it needs to know the session).
@@ -61,12 +70,21 @@ impl Lookups {
 
     /// The answer to a lookup started at `generation`: `None` if stale, else
     /// whether a waiting sign-out goes on now (a scheduled retry is dropped).
-    fn answered(&mut self, generation: u64) -> Option<bool> {
+    fn answered(&mut self, generation: u64, fresh_path: Option<String>) -> Option<bool> {
         if generation != self.generation {
             return None;
         }
         self.retry_at = 0.0;
+        self.fresh_for_path = fresh_path;
         Some(std::mem::take(&mut self.sign_out_waits))
+    }
+
+    /// Whether a page-visit refresh at `now` for `path` should be skipped:
+    /// either a Retry-After window is active, or an auth-changing answer just
+    /// landed for this exact path (consumed once).
+    fn should_skip_visit(&mut self, now: f64, path: &str) -> bool {
+        let fresh = self.fresh_for_path.take().as_deref() == Some(path);
+        fresh || self.wait(now).is_some()
     }
 
     /// The lookup started at `generation` was refused at `now`, to be asked
@@ -136,8 +154,18 @@ pub fn retry(problem: &Problem) {
 }
 
 /// Re-read `/ui/api/session` where who is signed in did not knowingly change
-/// (a page load, a visit to Account, a setting changed).
+/// (a page load, a setting changed).
 pub async fn refresh_session() {
+    let _ = ask().await;
+}
+
+/// Re-read `/ui/api/session` when opening a page that shows live usage,
+/// skipping the fetch if an auth-changing answer just landed for this route.
+pub async fn refresh_for_visit() {
+    let path = ctx().path.get_untracked();
+    if LOOKUPS.with_borrow_mut(|l| l.should_skip_visit(js_sys::Date::now(), &path)) {
+        return;
+    }
     let _ = ask().await;
 }
 
@@ -177,7 +205,9 @@ async fn ask() -> Asked {
     let answer = api::get("/ui/api/session").await;
     match answer.and_then(|v| serde_json::from_value::<SessionInfo>(v).map_err(api::unreadable)) {
         Ok(s) => {
-            let Some(sign_out_waits) = LOOKUPS.with_borrow_mut(|l| l.answered(generation)) else {
+            let auth_changed = c.session.with_untracked(|cur| auth_key(cur.as_ref())) != auth_key(Some(&s));
+            let fresh_path = auth_changed.then(|| c.path.get_untracked());
+            let Some(sign_out_waits) = LOOKUPS.with_borrow_mut(|l| l.answered(generation, fresh_path)) else {
                 return Asked::Stale;
             };
             c.problem.set(None);
@@ -399,9 +429,12 @@ mod tests {
         let mut l = Lookups::default();
         let before = l.generation;
         l.change();
-        assert_eq!(l.answered(before), None, "account A's late answer after B signed in");
+        assert_eq!(l.answered(before, Some("/account".into())), None, "account A's late answer after B signed in");
+        assert!(!l.should_skip_visit(0.0, "/account"), "stale answer must not skip visit refresh");
         assert_eq!(l.refused(before, 0.0, 30), None, "nor its refusal");
-        assert_eq!(l.answered(l.generation), Some(false));
+        assert_eq!(l.answered(l.generation, Some("/account".into())), Some(false));
+        assert!(l.should_skip_visit(0.0, "/account"));
+        assert!(!l.should_skip_visit(0.0, "/account"), "consumed once");
     }
 
     #[test]
@@ -418,7 +451,7 @@ mod tests {
         // An answer, or a change, drops a scheduled retry.
         let at = l.refused(g, 0.0, 0).unwrap();
         assert_eq!(at, 1_000.0, "at least a second");
-        l.answered(g);
+        l.answered(g, None);
         assert!(!l.due(at));
         let at = l.refused(g, 0.0, 5).unwrap();
         l.change();
@@ -431,11 +464,65 @@ mod tests {
         l.wait_to_sign_out();
         let g = l.generation;
         assert!(l.refused(g, 0.0, 30).is_some(), "the lookup it needed was refused");
-        assert_eq!(l.answered(g), Some(true), "the retry's answer signs out");
-        assert_eq!(l.answered(g), Some(false), "once");
+        assert_eq!(l.answered(g, Some("/account".into())), Some(true), "the retry's answer signs out");
+        assert_eq!(l.answered(g, None), Some(false), "once");
         l.wait_to_sign_out();
         l.change();
-        assert_eq!(l.answered(l.generation), Some(false), "signing in again drops it");
+        assert_eq!(l.answered(l.generation, None), Some(false), "signing in again drops it");
+    }
+
+    #[test]
+    fn account_skips_redundant_refresh_only_on_fresh_route_mounts() {
+        let mut l = Lookups::default();
+        let g = l.generation;
+        // Warm refresh with unchanged auth does not skip a subsequent visit refresh.
+        assert_eq!(l.answered(g, None), Some(false));
+        assert!(!l.should_skip_visit(0.0, "/account"));
+        // Cold load / startup recovery on /account skips the immediate visit refresh once.
+        assert_eq!(l.answered(g, Some("/account".into())), Some(false));
+        assert!(l.should_skip_visit(0.0, "/account"));
+        assert!(!l.should_skip_visit(0.0, "/account"));
+        // Auth change clears any unconsumed freshness.
+        assert_eq!(l.answered(g, Some("/account".into())), Some(false));
+        l.change();
+        assert!(!l.should_skip_visit(0.0, "/account"));
+
+        // auth_key distinguishes None, signed-out, pending, user id and role,
+        // while ignoring traffic/totp-only refreshes for the same user.
+        let signed_out = shown(json!({ "user": null, "csrf": null }));
+        let pending = shown(json!({ "user": null, "pending": true, "csrf": null }));
+        let ann = shown(json!({ "user": { "id": "u1", "username": "ann", "role": "member" }, "csrf": "t1" }));
+        let ann_fresh =
+            shown(json!({ "user": { "id": "u1", "username": "ann", "role": "member", "totp": true }, "csrf": "t2" }));
+        let ann_admin = shown(json!({ "user": { "id": "u1", "username": "ann", "role": "admin" }, "csrf": "t2" }));
+        assert_ne!(auth_key(None), auth_key(Some(&signed_out)));
+        assert_ne!(auth_key(Some(&signed_out)), auth_key(Some(&pending)));
+        assert_ne!(auth_key(Some(&signed_out)), auth_key(Some(&ann)));
+        assert_eq!(auth_key(Some(&ann)), auth_key(Some(&ann_fresh)));
+        assert_ne!(auth_key(Some(&ann)), auth_key(Some(&ann_admin)));
+
+        // Full route lifecycle sequence:
+        // 1. Cold /account startup 429 -> retry succeeds -> Account visit skips immediate re-fetch.
+        let mut flow = Lookups::default();
+        let g = flow.generation;
+        let at = flow.refused(g, 1_000.0, 15).unwrap();
+        assert!(flow.should_skip_visit(5_000.0, "/account"), "Retry-After still active");
+        assert!(flow.due(at));
+        assert_eq!(flow.answered(g, Some("/account".into())), Some(false));
+        assert!(flow.should_skip_visit(16_000.0, "/account"), "recovered /account mount skips immediate re-fetch");
+        // 2. Navigating to /tunnels then back to /account refreshes live traffic.
+        assert!(!flow.should_skip_visit(17_000.0, "/account"));
+        // 3. TOTP/email mutation on /account refreshes with same auth -> subsequent visit still refreshes.
+        assert_eq!(flow.answered(g, None), Some(false));
+        assert!(!flow.should_skip_visit(18_000.0, "/account"));
+        // 4. Cold /tunnels startup records "/tunnels" -> later navigation to /account refreshes.
+        let mut cold_tunnels = Lookups::default();
+        assert_eq!(cold_tunnels.answered(cold_tunnels.generation, Some("/tunnels".into())), Some(false));
+        assert!(!cold_tunnels.should_skip_visit(1_000.0, "/account"));
+
+        // Wiring invariant: Account uses refresh_for_visit instead of unconditional refresh_session.
+        let account = body(source(include_str!("account.rs")), "pub fn Account(");
+        assert!(account.contains("crate::session::refresh_for_visit().await"));
     }
 
     #[test]
