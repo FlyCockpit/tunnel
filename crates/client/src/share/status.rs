@@ -88,11 +88,7 @@ async fn inspect(mut entry: Entry, login: Option<&Login>) -> Inspection {
     } else {
         status
     };
-    if status.state == ConnState::Stopped
-        && crate::registry::Registry::discover(&Paths::at(entry.paths.dir.clone()))
-            .iter()
-            .any(|r| r.share.tunnel_id == entry.record.tunnel_id && r.replaced)
-    {
+    if status.state == ConnState::Stopped && entry.replaced {
         status.state = ConnState::Replaced;
     }
     status.tunnel_id = Some(entry.record.tunnel_id.clone());

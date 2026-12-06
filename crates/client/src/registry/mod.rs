@@ -73,6 +73,15 @@ pub(crate) struct Record {
     pub(crate) removing: bool,
     #[serde(default)]
     pub(crate) replaced: bool,
+    /// Adopted while a daemon without positive durable-persistence confirmation
+    /// was still running. Losing runtime state before confirmation transitions
+    /// this record to `replaced` instead of reconnecting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) legacy_unconfirmed: bool,
+    /// `daemon.lock` start id of the daemon that positively claimed this record
+    /// via `daemon_holds(..., Some(start_id))`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) confirmed_start_id: Option<String>,
 }
 impl Record {
     pub(crate) fn restorable(&self, now: i64) -> bool {
@@ -81,6 +90,14 @@ impl Record {
             && !self.share.ending
             && !self.replaced
             && self.share.expires_at > now
+    }
+    /// Whether the currently held `daemon.lock` belongs to the daemon that
+    /// positively claimed durable persistence for this record.
+    pub(crate) fn daemon_confirmed(&self, lock_path: &std::path::Path) -> bool {
+        let Some(expected) = self.confirmed_start_id.as_deref().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        files::read(lock_path, 64).ok().flatten().is_some_and(|b| b == expected.as_bytes())
     }
 }
 #[derive(Clone)]
@@ -136,13 +153,13 @@ impl Registry {
         let registry = Self::resolve()?;
         Ok(registry.dir.parent().expect("registry has a parent").join("service-offered"))
     }
-    /// Discovery adopts only missing legacy records and tolerates unavailable
-    /// persistence. Mutations use the stricter reserved operations instead.
+    /// Discovery adopts missing legacy records, syncs runtime replacement state,
+    /// and tolerates unavailable persistence. Mutations use reserved operations.
     pub(crate) fn discover(root: &Paths) -> Vec<Record> {
         Self::best_effort(|registry| {
-            let records = registry.list()?;
+            registry.ensure()?;
             registry.adopt_runtime(root)?;
-            Ok(records)
+            registry.list()
         })
         .unwrap_or_default()
     }
@@ -201,8 +218,8 @@ impl Registry {
     fn write(&self, share: &Shared, paths: &Paths) -> anyhow::Result<()> {
         self.write_record(share, paths, None)
     }
-    /// `adopted`: only a missing record, with the daemon's saved `replaced`.
-    fn write_record(&self, share: &Shared, paths: &Paths, adopted: Option<bool>) -> anyhow::Result<()> {
+    /// `adopted`: only a missing record, with `(replaced, legacy_unconfirmed)`.
+    fn write_record(&self, share: &Shared, paths: &Paths, adopted: Option<(bool, bool)>) -> anyhow::Result<()> {
         if share.kind != Kind::Background {
             return Ok(());
         }
@@ -229,11 +246,14 @@ impl Registry {
         {
             share.server = login.server;
         }
+        let (adopted_replaced, adopted_legacy_unconfirmed) = adopted.unwrap_or((false, false));
         let record = Record {
             share: share.clone(),
             runtime_dir: paths.dir.clone(),
             removing: share.ending || old.as_ref().is_some_and(|r| r.removing),
-            replaced: adopted.unwrap_or(false) || old.as_ref().is_some_and(|r| r.replaced),
+            replaced: adopted_replaced || old.as_ref().is_some_and(|r| r.replaced),
+            legacy_unconfirmed: adopted_legacy_unconfirmed || old.as_ref().is_some_and(|r| r.legacy_unconfirmed),
+            confirmed_start_id: old.and_then(|r| r.confirmed_start_id),
         };
         files::atomic(&self.path(&share.tunnel_id)?, &serde_json::to_vec_pretty(&record)?)
     }
@@ -378,22 +398,45 @@ impl Registry {
                 Err(error) => crate::storage::diagnostics::warn(&paths.dir.join("share.json"), &error),
             }
         }
+        // Also synchronize recorded runtime directories (for example, a live
+        // legacy daemon still running under a previous XDG_RUNTIME_DIR).
+        if let Ok(records) = self.list() {
+            for record in records {
+                if !record.runtime_dir.exists() {
+                    continue;
+                }
+                let paths = Paths::at(record.runtime_dir.clone()).for_share();
+                if check_private_dir(&paths.dir).is_err() {
+                    continue;
+                }
+                if let Err(error) = self.sync_existing_runtime(&paths, &record) {
+                    crate::storage::diagnostics::warn(&paths.dir.join("share.json"), &error);
+                }
+            }
+        }
         Ok(())
     }
 
     /// Adoption and deletion share a lock; always re-read after acquiring it.
+    /// Existing records also sync durable `replaced` / `legacy_unconfirmed` state
+    /// from runtime files under the documented lock order.
     fn adopt_share(&self, paths: &Paths) -> anyhow::Result<()> {
         check_private_dir(&paths.dir)?;
         let Some(share) = runtime_share(paths)? else { return Ok(()) };
         self.ensure()?;
         match self.get(&share.tunnel_id) {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(existing)) => return self.sync_existing_runtime(paths, &existing),
             Ok(None) => {}
             Err(error) => {
                 crate::storage::diagnostics::warn(&self.path(&share.tunnel_id)?, &error);
                 return Ok(());
             }
         }
+        // Probe daemon.lock BEFORE share.lock (matching documented lock order:
+        // daemon.lock -> share.lock -> registry.lock) and keep the lock held
+        // while reading state.json so a concurrently exiting 1.0 daemon cannot
+        // write replaced=true between the state read and the lock probe.
+        let daemon = files::lock(&paths.lock_file, false)?;
         let _lock = files::lock(&paths.dir.join("share.lock"), false)?.ok_or(Deferred)?;
         let Some(mut share) = runtime_share(paths)? else { return Ok(()) };
         let mut replaced = false;
@@ -410,7 +453,59 @@ impl Registry {
                 return Ok(());
             }
         }
-        self.write_record(&share, paths, Some(replaced))
+        // Any live daemon running before this record existed (whether 1.0 or an
+        // unclaimed 1.1.0 daemon, with or without state.json) has not claimed
+        // durable persistence and stays unconfirmed until proven otherwise.
+        let legacy_unconfirmed = !replaced && daemon.is_none();
+        self.write_record(&share, paths, Some((replaced, legacy_unconfirmed)))
+    }
+
+    /// Sync runtime `replaced` and `legacy_unconfirmed` transitions for an
+    /// already-adopted share using the full lock order so concurrent `share --to`
+    /// takeovers are never overwritten.
+    fn sync_existing_runtime(&self, paths: &Paths, existing: &Record) -> anyhow::Result<()> {
+        let id = &existing.share.tunnel_id;
+        let pre_replaced = !existing.replaced
+            && crate::state::Persisted::load_bounded(&paths.state_file)
+                .ok()
+                .flatten()
+                .is_some_and(|s| existing.share.owns(&s) && s.replaced);
+        let pre_unconfirmed_live = !existing.replaced
+            && !existing.removing
+            && !existing.legacy_unconfirmed
+            && !existing.daemon_confirmed(&paths.lock_file);
+        if !existing.legacy_unconfirmed && !pre_replaced && !pre_unconfirmed_live {
+            return Ok(());
+        }
+        // Full lock order: reservation -> operation.lock -> daemon.lock -> share.lock -> registry.lock.
+        let Ok(_reservation) = self.lock_share(id) else { return Ok(()) };
+        let Some(_operation) = files::lock(&paths.dir.join("operation.lock"), false)? else { return Ok(()) };
+        let daemon = files::lock(&paths.lock_file, false)?;
+        let Some(_share) = files::lock(&paths.dir.join("share.lock"), false)? else { return Ok(()) };
+        let Some(latest) = self.get(id)? else { return Ok(()) };
+        let state = crate::state::Persisted::load_bounded(&paths.state_file)?;
+        if state.as_ref().is_some_and(|s| !latest.share.owns(s)) {
+            return Ok(());
+        }
+        if daemon.is_some() {
+            match state {
+                Some(ref s) if s.replaced => self.transition(id, Transition::Replaced)?,
+                Some(ref s) if !s.revoked && latest.legacy_unconfirmed => self.transition(id, Transition::Confirm)?,
+                None if latest.legacy_unconfirmed && latest.runtime_dir == paths.dir => {
+                    self.transition(id, Transition::Replaced)?;
+                }
+                _ => {}
+            }
+        } else if !latest.replaced
+            && !latest.removing
+            && !latest.legacy_unconfirmed
+            && !latest.daemon_confirmed(&paths.lock_file)
+        {
+            // A live daemon that never positively claimed this record (1.0 or an
+            // unclaimed 1.1.0 daemon) cannot be trusted to persist exit 4.
+            self.transition(id, Transition::MarkUnconfirmed)?;
+        }
+        Ok(())
     }
 
     /// Startup owns availability probing and legacy discovery as one operation.
@@ -430,8 +525,23 @@ impl Registry {
         }
         self.update(id, |record| match transition {
             Transition::Removing => record.removing = true,
-            Transition::Replaced => record.replaced = true,
-            Transition::Resume => record.replaced = false,
+            Transition::Replaced => {
+                record.replaced = true;
+                record.legacy_unconfirmed = false;
+                record.confirmed_start_id = None;
+            }
+            Transition::MarkUnconfirmed => {
+                record.legacy_unconfirmed = true;
+                record.confirmed_start_id = None;
+            }
+            Transition::Confirm => {
+                record.legacy_unconfirmed = false;
+                record.confirmed_start_id = None;
+            }
+            Transition::Resume => {
+                record.replaced = false;
+                record.legacy_unconfirmed = false;
+            }
             Transition::Forget => unreachable!(),
         })
     }
@@ -442,6 +552,10 @@ pub(crate) enum Transition {
     Forget,
     Removing,
     Replaced,
+    /// An already-adopted record was observed with a still-running pre-1.1 daemon.
+    MarkUnconfirmed,
+    /// An unconfirmed daemon exited without replacement.
+    Confirm,
     /// A command serves the share again.
     Resume,
 }

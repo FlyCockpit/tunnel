@@ -87,7 +87,7 @@ impl Reservation {
         let operation = files::lock(&paths.dir.join("operation.lock"), false)?.ok_or(Deferred)?;
         let daemon = files::lock(&paths.lock_file, false)?;
         let _share = files::lock(&paths.dir.join("share.lock"), false)?.ok_or(Deferred)?;
-        let latest = self.record()?;
+        let mut latest = self.record()?;
         anyhow::ensure!(removing || (!latest.removing && !latest.share.ending), Deferred);
         let shared = files::read(&paths.dir.join("share.json"), 128 * 1024)?
             .map(|bytes| serde_json::from_slice::<Shared>(&bytes).context("malformed runtime share record"))
@@ -113,6 +113,32 @@ impl Reservation {
         }
         anyhow::ensure!(removing || shared.as_ref().is_none_or(|s| !s.ending), Deferred);
         if daemon.is_some() {
+            if state.as_ref().is_some_and(|s| s.replaced) {
+                if !latest.replaced || latest.legacy_unconfirmed {
+                    self.registry.transition(&self.id, super::Transition::Replaced)?;
+                    latest.replaced = true;
+                    latest.legacy_unconfirmed = false;
+                }
+            } else if state.is_none() && latest.legacy_unconfirmed {
+                // Runtime state disappeared while a pre-1.1 daemon's final
+                // state was unobserved: refuse blind restoration (and never
+                // fabricate a non-replaced state during removal preparation).
+                self.registry.transition(&self.id, super::Transition::Replaced)?;
+                latest.replaced = true;
+                latest.legacy_unconfirmed = false;
+            } else if !removing && state.as_ref().is_some_and(|s| !s.revoked) && latest.legacy_unconfirmed {
+                self.registry.transition(&self.id, super::Transition::Confirm)?;
+                latest.legacy_unconfirmed = false;
+            }
+        } else if !removing
+            && !latest.replaced
+            && !latest.legacy_unconfirmed
+            && !latest.daemon_confirmed(&paths.lock_file)
+        {
+            self.registry.transition(&self.id, super::Transition::MarkUnconfirmed)?;
+            latest.legacy_unconfirmed = true;
+        }
+        if daemon.is_some() {
             // Existing state contains the latest daemon port set. Repair only
             // missing files, so a snapshot never overwrites newer runtime state.
             if shared.is_none() {
@@ -131,7 +157,7 @@ impl Reservation {
                     ports: latest.share.ports.clone(),
                     target: latest.share.target,
                     tunnel_id: Some(latest.share.tunnel_id.clone()),
-                    replaced: latest.replaced,
+                    replaced: latest.replaced || latest.legacy_unconfirmed,
                     ..Default::default()
                 }
                 .save(&paths.state_file)?;

@@ -706,3 +706,200 @@ async fn service_test_processes_stop_during_panic_unwinding() {
     let mut replacement = supervisor(&machine).await;
     terminate(&mut replacement).await;
 }
+
+/// A live 1.0 daemon (empty daemon.lock) adopted while unsupervised cannot write
+/// `replaced` into the registry itself; losing runtime state afterwards must not
+/// resurrect it until the user explicitly takes it back with `share --to`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_does_not_resurrect_unsupervised_legacy_share_after_runtime_loss() {
+    let server = server::Server::start().await;
+    let machine = Machine::new(&server.api, &server.ws);
+    let share = machine.json(&["share", "3000", "--json"]).await;
+    let dir = machine.share_dir(id(&share));
+    ipc(&dir, serde_json::json!({"type":"stop"})).await;
+    drop(daemon_lock(&dir).await);
+    let token: Value = serde_json::from_slice(&std::fs::read(dir.join("share.json")).unwrap()).unwrap();
+    let record = machine.root.join("registry").join(format!("{}.json", id(&share)));
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_file(&record).unwrap();
+
+    // Place a 1.0 layout in the root while a 1.0 daemon holds an empty daemon.lock.
+    std::fs::write(
+        machine.root.join("share.json"),
+        serde_json::json!({"tunnel_id":id(&share),"api":server.api}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        machine.root.join("state.json"),
+        serde_json::json!({"server":server.ws,"token":token["token"],"ports":[3000],"revoked":false,
+            "replaced":false,"tunnel_id":id(&share),"host_template":null})
+        .to_string(),
+    )
+    .unwrap();
+    let legacy_lock = daemon_lock(&machine.root).await;
+    assert_eq!(std::fs::metadata(machine.root.join("daemon.lock")).unwrap().len(), 0);
+
+    // 1.1 status adopts the running 1.0 share as legacy_unconfirmed.
+    let _ = machine.run(&["status", "--json"]).await;
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(saved()["replaced"], false);
+    assert_eq!(saved()["legacy_unconfirmed"], true);
+
+    // The 1.0 daemon is replaced while unsupervised and volatile runtime files are
+    // wiped before any supervisor or 1.1 CLI observes state.json.
+    drop(legacy_lock);
+    for file in ["share.json", "state.json", "daemon.lock"] {
+        let _ = std::fs::remove_file(machine.root.join(file));
+    }
+
+    let sessions = || server.data.lock().unwrap().sessions[id(&share)];
+    let mut service = supervisor(&machine).await;
+    wait_for(|| saved()["replaced"] == true).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(sessions(), 1, "supervisor must not reconnect an unconfirmed 1.0 share after runtime loss");
+    assert_eq!(saved().get("legacy_unconfirmed"), None);
+    let status = machine.run(&["status", "--json"]).await;
+    assert_eq!(status.status.code(), Some(4));
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["shares"][0]["state"], "replaced");
+    terminate(&mut service).await;
+
+    // Explicit `share --to` takes it back with a 1.1 daemon and makes it durable.
+    machine.json(&["share", "5173", "--to", id(&share), "--json"]).await;
+    wait_for(|| sessions() == 2).await;
+    assert_eq!(saved()["replaced"], false);
+    assert_eq!(saved().get("legacy_unconfirmed"), None);
+    ipc(&machine.root, serde_json::json!({"type":"stop"})).await;
+    drop(daemon_lock(&machine.root).await);
+    for file in ["share.json", "state.json"] {
+        let _ = std::fs::remove_file(machine.root.join(file));
+    }
+    let mut service = supervisor(&machine).await;
+    wait_for(|| sessions() == 3).await;
+    terminate(&mut service).await;
+}
+
+/// When an already-adopted 1.0 daemon exits 4 (writing `replaced` only to
+/// runtime state.json), the next 1.1 listing persists `replaced` durably.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_status_syncs_replaced_from_unsupervised_legacy_state() {
+    let server = server::Server::start().await;
+    let machine = Machine::new(&server.api, &server.ws);
+    let share = machine.json(&["share", "3000", "--json"]).await;
+    let dir = machine.share_dir(id(&share));
+    ipc(&dir, serde_json::json!({"type":"stop"})).await;
+    drop(daemon_lock(&dir).await);
+    let token: Value = serde_json::from_slice(&std::fs::read(dir.join("share.json")).unwrap()).unwrap();
+    let record = machine.root.join("registry").join(format!("{}.json", id(&share)));
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_file(&record).unwrap();
+
+    std::fs::write(
+        machine.root.join("share.json"),
+        serde_json::json!({"tunnel_id":id(&share),"api":server.api}).to_string(),
+    )
+    .unwrap();
+    let state_json = |replaced: bool| {
+        serde_json::json!({"server":server.ws,"token":token["token"],"ports":[3000],"revoked":false,
+            "replaced":replaced,"tunnel_id":id(&share),"host_template":null})
+        .to_string()
+    };
+    std::fs::write(machine.root.join("state.json"), state_json(false)).unwrap();
+    let legacy_lock = daemon_lock(&machine.root).await;
+    let _ = machine.run(&["status", "--json"]).await;
+    drop(legacy_lock);
+
+    // 1.0 daemon exits 4 and writes replaced=true only to runtime state.json.
+    std::fs::write(machine.root.join("state.json"), state_json(true)).unwrap();
+    let status = machine.run(&["status", "--json"]).await;
+    assert_eq!(status.status.code(), Some(4));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(saved["replaced"], true);
+    assert_eq!(saved.get("legacy_unconfirmed"), None);
+}
+
+/// A 1.1 share daemon started without TUNNEL_SHARE_RECORD still locates its
+/// durable registry record (both explicit root and default XDG state home) and
+/// persists `replaced` on exit 4 so runtime loss cannot resurrect it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupervised_daemon_without_record_env_persists_replaced_durably() {
+    for default_layout in [false, true] {
+        let server = server::Server::start().await;
+        let machine = if default_layout {
+            Machine::new_default(&server.api, &server.ws)
+        } else {
+            Machine::new(&server.api, &server.ws)
+        };
+        let share = machine.json(&["share", "3000", "--json"]).await;
+        let dir = machine.share_dir(id(&share));
+        let record = if default_layout {
+            machine.root.join(".local/state/tunnel/shares").join(format!("{}.json", id(&share)))
+        } else {
+            machine.root.join("registry").join(format!("{}.json", id(&share)))
+        };
+        ipc(&dir, serde_json::json!({"type":"stop"})).await;
+        drop(daemon_lock(&dir).await);
+        // Recreate state.json and launch the share daemon WITHOUT TUNNEL_SHARE_RECORD.
+        let shared: Value = serde_json::from_slice(&std::fs::read(dir.join("share.json")).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::json!({"server":server.ws,"token":shared["token"],"ports":[3000],"revoked":false,
+                "replaced":false,"tunnel_id":id(&share),"host_template":null})
+            .to_string(),
+        )
+        .unwrap();
+        let mut cmd = machine.daemon(&dir);
+        if default_layout {
+            cmd.env("HOME", &machine.root);
+        }
+        let mut daemon = Process::new(cmd.spawn().unwrap(), false);
+        wait_for(|| server.data.lock().unwrap().sessions[id(&share)] == 2).await;
+
+        server.replace(id(&share));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), daemon.wait()).await.unwrap().unwrap().code(),
+            Some(4)
+        );
+        let saved: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(saved["replaced"], true, "default_layout={default_layout}");
+
+        // Wipe runtime dir and start supervisor: must NOT reconnect.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut service = supervisor(&machine).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(server.data.lock().unwrap().sessions[id(&share)], 2);
+        terminate(&mut service).await;
+    }
+}
+
+/// Updating a live confirmed share with `share --to` reuses the running daemon
+/// and must preserve its durable confirmation across status and reboot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_share_to_preserves_durable_confirmation_across_status_and_runtime_loss() {
+    let server = server::Server::start().await;
+    let machine = Machine::new(&server.api, &server.ws);
+    let share = machine.json(&["share", "3000", "--json"]).await;
+    let dir = machine.share_dir(id(&share));
+    let record = machine.root.join("registry").join(format!("{}.json", id(&share)));
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
+    let claim = saved()["confirmed_start_id"].as_str().unwrap().to_string();
+
+    machine.json(&["share", "5173", "--to", id(&share), "--json"]).await;
+    assert_eq!(saved()["confirmed_start_id"].as_str(), Some(claim.as_str()));
+    assert_eq!(saved().get("legacy_unconfirmed"), None);
+
+    // Listing while live must not downgrade the confirmed daemon.
+    let status = machine.json(&["status", "--json"]).await;
+    assert_eq!(status["shares"][0]["connected"], true);
+    assert_eq!(saved().get("legacy_unconfirmed"), None);
+    assert_eq!(saved()["confirmed_start_id"].as_str(), Some(claim.as_str()));
+
+    // Clean stop + volatile runtime wipe -> supervisor still restores it.
+    ipc(&dir, serde_json::json!({"type":"stop"})).await;
+    drop(daemon_lock(&dir).await);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut service = supervisor(&machine).await;
+    wait_for(|| server.data.lock().unwrap().sessions[id(&share)] == 2).await;
+    assert_eq!(saved()["replaced"], false);
+    terminate(&mut service).await;
+}

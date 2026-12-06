@@ -278,6 +278,17 @@ pub(super) fn start(
         children.0.entry(id).or_insert_with(|| Managed::external(paths));
         return Ok(());
     }
+    if let Some(state) = crate::state::Persisted::load_bounded(&paths.state_file)? {
+        if state.revoked {
+            forget_folder(&paths, &id)?;
+            registry.transition(&id, crate::registry::Transition::Forget)?;
+            return Err(crate::registry::Deferred.into());
+        }
+        if state.replaced {
+            registry.transition(&id, crate::registry::Transition::Replaced)?;
+            return Err(crate::registry::Deferred.into());
+        }
+    }
     launch(exe, children, &latest, reservation, paths)
 }
 fn launch(

@@ -74,10 +74,42 @@ impl Registry {
         Self::existing(&id).ok()??.path(&id).ok()
     }
 
-    /// Written only by the daemon holding daemon.lock: whether another client
-    /// took the tunnel from it. A start clears it. Lost runtime state must not
-    /// bring a replaced share back, supervised or not.
-    pub(crate) fn daemon_holds(record: &Path, state: &Persisted, holds: bool) -> anyhow::Result<()> {
+    /// Locate a share's durable registry record from inside a running share
+    /// daemon (whose `--state-dir` is the share's own folder, not the root).
+    /// Checks both the explicit root's `registry/` and the default user registry.
+    pub(crate) fn record_for_daemon(paths: &Paths) -> Option<PathBuf> {
+        let id = runtime_record(paths).ok()??.tunnel_id;
+        let mut candidates = Vec::new();
+        if paths.is_folder_of(&id)
+            && let Some(root) = paths.dir.parent().and_then(|p| p.parent())
+        {
+            candidates.push(root.join("registry"));
+        } else {
+            candidates.push(paths.dir.join("registry"));
+        }
+        if let Ok(default_dir) = super::registry_dir(
+            None,
+            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+        ) {
+            candidates.push(default_dir);
+        }
+        for dir in candidates {
+            if !dir.is_dir() {
+                continue;
+            }
+            let registry = Self { dir };
+            if registry.get(&id).ok().flatten().is_some() {
+                return registry.path(&id).ok();
+            }
+        }
+        None
+    }
+
+    /// Written only by the daemon holding daemon.lock: `Some(start_id)` when a
+    /// daemon positively claims the share, `None` when another client took the
+    /// tunnel from it. Lost runtime state must not bring a replaced share back.
+    pub(crate) fn daemon_holds(record: &Path, state: &Persisted, start_id: Option<&str>) -> anyhow::Result<()> {
         let id = record.file_stem().and_then(|s| s.to_str()).context("record has no id")?;
         let registry = Self { dir: record.parent().context("record has no directory")?.into() };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -85,7 +117,9 @@ impl Registry {
             let result = registry.update(id, |record| {
                 // An older command may have switched a 1.0 root to another tunnel.
                 if record.share.owns(state) {
-                    record.replaced = !holds;
+                    record.replaced = start_id.is_none();
+                    record.legacy_unconfirmed = false;
+                    record.confirmed_start_id = start_id.map(str::to_owned);
                 }
             });
             match result {

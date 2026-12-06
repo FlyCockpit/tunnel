@@ -244,8 +244,11 @@ impl Daemon {
             g.last_error = Some(why.to_string());
             self.save(&g);
             if state == ConnState::Replaced
-                && let Some(record) = &self.record
-                && let Err(e) = Registry::daemon_holds(record, &g.persisted, false)
+                && let Some(record) = self
+                    .record
+                    .clone()
+                    .or_else(|| self.paths.is_share().then(|| Registry::record_for_daemon(&self.paths)).flatten())
+                && let Err(e) = Registry::daemon_holds(&record, &g.persisted, None)
             {
                 warn!(error = %format!("{e:#}"), "could not record that the share was replaced");
             }
@@ -617,7 +620,7 @@ pub async fn run(share: bool) -> anyhow::Result<()> {
         return Ok(());
     };
     // Under the lock: a supervisor drops an earlier daemon's exit status.
-    record_start(&lock).context("writing the daemon lock file")?;
+    let start_id = record_start(&lock).context("writing the daemon lock file")?;
     if share && !share_start_allowed(&paths) {
         info!("share was removed or is ending; exiting");
         return Ok(());
@@ -651,9 +654,12 @@ pub async fn run(share: bool) -> anyhow::Result<()> {
     persisted.replaced = false;
     persisted.server = resolve_server(env_nonempty(ENV_SERVER).as_deref(), Some(persisted.server.as_str()))?;
     persisted.save(&paths.state_file).context("writing state file")?;
-    let record = std::env::var_os(paths::ENV_SHARE_RECORD).filter(|_| share).map(PathBuf::from);
+    let record = std::env::var_os(paths::ENV_SHARE_RECORD)
+        .filter(|_| share)
+        .map(PathBuf::from)
+        .or_else(|| share.then(|| Registry::record_for_daemon(&paths)).flatten());
     if let Some(record) = &record
-        && let Err(e) = Registry::daemon_holds(record, &persisted, true)
+        && let Err(e) = Registry::daemon_holds(record, &persisted, Some(&start_id))
     {
         warn!(error = %format!("{e:#}"), "could not update the share's record");
     }
@@ -718,13 +724,14 @@ fn root_share_owning(paths: &Paths, states: &[&Persisted]) -> Option<String> {
 
 /// Every daemon start leaves its own id in daemon.lock (never unlinked while
 /// held), whoever made it: the supervisor's id for its children, else a random one.
-fn record_start(lock: &File) -> io::Result<()> {
+fn record_start(lock: &File) -> io::Result<String> {
     use std::os::unix::fs::FileExt;
     let id = env_nonempty(paths::ENV_START_ID)
         .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or_else(|| format!("{:016x}", rand::random::<u64>()));
     lock.write_all_at(id.as_bytes(), 0)?;
-    lock.set_len(16)
+    lock.set_len(16)?;
+    Ok(id)
 }
 
 /// The daemon holds the tunnel token in memory: keep other processes of the

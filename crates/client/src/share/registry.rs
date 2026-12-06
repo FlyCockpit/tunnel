@@ -19,6 +19,7 @@ pub(crate) struct Entry {
     pub(super) paths: Paths,
     pub(super) record: Shared,
     pub(super) legacy: bool,
+    pub(super) replaced: bool,
 }
 
 impl Entry {
@@ -85,7 +86,7 @@ pub(super) async fn forget_shared_if(paths: &Paths, id: &str) -> anyhow::Result<
 pub(crate) fn entries(root: &Paths) -> anyhow::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     if let Some(record) = load_shared(root) {
-        entries.push(Entry { paths: root.clone().for_share(), record, legacy: true });
+        entries.push(Entry { paths: root.clone().for_share(), record, legacy: true, replaced: false });
     }
     // An explicit root can still host a legacy socket even when a nested share socket cannot fit.
     let Ok(shares) = root.shares_dir() else { return Ok(entries) };
@@ -104,7 +105,7 @@ pub(crate) fn entries(root: &Paths) -> anyhow::Result<Vec<Entry>> {
             }
             let paths = Paths::at(dir.path()).for_share();
             if let Some(record) = load_shared(&paths).filter(|s| s.tunnel_id == id) {
-                entries.push(Entry { paths, record, legacy: false });
+                entries.push(Entry { paths, record, legacy: false, replaced: false });
             }
         }
     }
@@ -118,6 +119,7 @@ fn merge_persistent(root: &Paths, entries: &mut Vec<Entry>) -> anyhow::Result<()
     for record in records {
         if let Some(entry) = entries.iter_mut().find(|e| e.record.tunnel_id == record.share.tunnel_id) {
             entry.record.ending |= record.removing || record.share.ending;
+            entry.replaced |= record.replaced || (record.legacy_unconfirmed && !entry.paths.state_file.exists());
             continue;
         }
         // One unusable runtime directory must not hide the other shares.
@@ -125,9 +127,10 @@ fn merge_persistent(root: &Paths, entries: &mut Vec<Entry>) -> anyhow::Result<()
             crate::storage::diagnostics::warn(&record.runtime_dir, &error);
             Paths::at(record.runtime_dir.clone()).for_share()
         });
+        let replaced = record.replaced || (record.legacy_unconfirmed && !paths.state_file.exists());
         let mut shared = record.share;
         shared.ending |= record.removing;
-        entries.push(Entry { paths, record: shared, legacy: false });
+        entries.push(Entry { paths, record: shared, legacy: false, replaced });
     }
     Ok(())
 }

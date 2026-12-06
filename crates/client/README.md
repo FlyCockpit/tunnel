@@ -78,7 +78,7 @@ tunnel links [ID|NAME]                                   # a share's links (ids,
 tunnel unlink <LINK ID> [--share ID|NAME]                # revoke one link and the visits it allowed
 tunnel unshare [ID|NAME] [PORT …]                        # delete a share (or stop sharing just those ports)
 tunnel unshare --all                                     # delete every share
-tunnel ice --share <ID|NAME>                             # a share's ICE config (an expose tunnel or a 1.0 share wins; else the named or only share)
+tunnel ice --share <ID|NAME>                             # a share's ICE config (always targets that share; without --share, an expose tunnel or 1.0 share wins)
 tunnel logout
 ```
 
@@ -224,7 +224,8 @@ name, kind, creation and expiry times, runtime directory, and `removing` and
 `replaced` flags. They never contain the visitor password. Treat the registry
 as credentials. `--for` and `--until-exit` shares never enter this registry.
 A 1.0 root `share.json` is adopted when its tunnel token is known. Adoption
-only fills a missing registry record; listing never overwrites an existing one.
+fills a missing registry record and syncs durable replacement/confirmation flags
+for existing records without overwriting other saved fields.
 If the registry is unusable, runtime commands still work and warn once on
 stderr that background shares will not survive a reboot. Missing `HOME` alone
 is silent. Service inspection is also best effort in `tunnel status`.

@@ -6,6 +6,7 @@ fn entry(id: &str, name: Option<&str>, ended: bool) -> Entry {
     Entry {
         paths: Paths::at(std::path::PathBuf::from("/nonexistent")),
         legacy: false,
+        replaced: false,
         record: Shared {
             tunnel_id: id.into(),
             name: name.map(str::to_string),
@@ -148,7 +149,7 @@ async fn unshare_all_continues_after_partial_failure_and_keeps_retry_record() {
         let mut record = entry(id, None, false).record;
         record.api = api.clone();
         save_shared(&paths, &record).await.unwrap();
-        listed.push(Entry { paths, record, legacy: false });
+        listed.push(Entry { paths, record, legacy: false, replaced: false });
     }
     let login = crate::login::Login { name: "test".into(), api, server: String::new(), token: "tncli_test".into() };
     assert_eq!(super::lifecycle::unshare_all(listed, Ok(Some(login))).await, 1);
