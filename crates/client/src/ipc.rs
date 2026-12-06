@@ -564,13 +564,18 @@ pub(crate) async fn ask_reserved(
         (reach, _) => reach,
     };
     match reach {
-        Reach::Running(stream) => match call(stream, &req, REQUEST_TIMEOUT).await? {
-            Some(Response::Error { message }) => bail!("{message}"),
-            Some(resp) => Ok(Answer::Response(resp)),
-            None => daemon_gone(paths, report).map(Answer::Exit),
-        },
+        Reach::Running(stream) => ask_on(paths, stream, req, report).await,
         Reach::Terminal(p, state) => Ok(Answer::Exit(report_terminal(&p, state, report))),
         Reach::Stopped => Ok(Answer::Stopped),
+    }
+}
+
+/// Send one request on an already-connected (and caller-validated) daemon stream.
+pub(crate) async fn ask_on(paths: &Paths, stream: UnixStream, req: Request, report: Report) -> anyhow::Result<Answer> {
+    match call(stream, &req, REQUEST_TIMEOUT).await? {
+        Some(Response::Error { message }) => bail!("{message}"),
+        Some(resp) => Ok(Answer::Response(resp)),
+        None => daemon_gone(paths, report).map(Answer::Exit),
     }
 }
 

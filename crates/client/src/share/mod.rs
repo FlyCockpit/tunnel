@@ -297,15 +297,51 @@ pub(crate) async fn guard_legacy(root: &Paths, token: Option<&str>) -> anyhow::R
     Ok(())
 }
 
-pub(crate) async fn ice_paths(root: Paths, target: Option<&str>) -> anyhow::Result<Paths> {
+/// Resolve the daemon paths for `tunnel ice [--share <target>]`, returning an
+/// already-validated IPC stream when a live legacy root daemon is targeted so
+/// validation and retrieval share one connection.
+pub(crate) async fn ice_target(
+    root: Paths,
+    target: Option<&str>,
+) -> anyhow::Result<(Paths, Option<tokio::net::UnixStream>)> {
+    if let Some(target) = target {
+        let entry = registry::resolve(&root, Some(target)).await?;
+        let root_share = entry.legacy || !entry.paths.is_folder_of(&entry.record.tunnel_id);
+        if root_share {
+            let state = Persisted::load(&entry.paths.state_file);
+            let owns_state = state.as_ref().is_some_and(|s| entry.record.owns(s));
+            let other_share =
+                registry::load_shared(&entry.paths).is_some_and(|s| s.tunnel_id != entry.record.tunnel_id);
+            if let Ok(mut stream) = tokio::net::UnixStream::connect(&entry.paths.socket).await {
+                let matches = matches!(
+                    crate::ipc::call_on(&mut stream, &Request::Status, Duration::from_secs(2)).await,
+                    Ok(Some(Response::Status { status }))
+                        if status.tunnel_id.as_deref() == Some(entry.record.tunnel_id.as_str())
+                            || (status.tunnel_id.is_none() && owns_state)
+                );
+                if !matches {
+                    bail!("the root daemon no longer serves share {}", terminal_text(&entry.record.tunnel_id));
+                }
+                return Ok((entry.paths, Some(stream)));
+            } else if other_share || (state.is_some() && !owns_state) {
+                bail!("the root daemon no longer serves share {}", terminal_text(&entry.record.tunnel_id));
+            }
+        }
+        return Ok((entry.paths, None));
+    }
     if root.state_file.exists() || tokio::net::UnixStream::connect(&root.socket).await.is_ok() {
         let legacy = registry::load_shared(&root).is_some_and(|shared| {
             registry::persisted_share_token(&shared, Persisted::load(&root.state_file)).is_some()
         });
-        return Ok(if legacy { root.for_share() } else { root });
+        return Ok((if legacy { root.for_share() } else { root }, None));
     }
-    if target.is_none() && !registry::entries(&root)?.iter().any(|entry| !entry.ended()) {
+    if !registry::entries(&root)?.iter().any(|entry| !entry.ended()) {
         bail!("the tunnel daemon is not running; run `tunnel expose <PORT>` first");
     }
-    Ok(registry::resolve(&root, target).await?.paths)
+    Ok((registry::resolve(&root, None).await?.paths, None))
+}
+
+#[cfg(test)]
+pub(crate) async fn ice_paths(root: Paths, target: Option<&str>) -> anyhow::Result<Paths> {
+    Ok(ice_target(root, target).await?.0)
 }

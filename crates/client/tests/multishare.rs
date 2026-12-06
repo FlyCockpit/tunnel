@@ -466,3 +466,40 @@ async fn foreground_setup_deadline_cancels_slow_api_successfully() {
     assert!(!machine.share_dir("a000000001").exists());
     assert_eq!(server.count(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ice_share_targets_named_share_even_while_root_expose_daemon_runs() {
+    tunnel_protocol::tls::install_crypto_provider().unwrap();
+    let server = server::Server::start().await;
+    let machine = Machine::new(&server.api, &server.ws);
+    let exposed = create_remote(&server, "root-expose").await;
+    let mut expose = machine.command(&["expose", "3000"]);
+    expose.env("TUNNEL_TOKEN", exposed["tunnel_token"].as_str().unwrap()).env("TUNNEL_SERVER", &server.ws);
+    let expose_out = expose.output().await.unwrap();
+    assert!(expose_out.status.success(), "{}", String::from_utf8_lossy(&expose_out.stderr));
+
+    let share = machine.json(&["share", "5173", "--name", "target-ice", "--json"]).await;
+    let share_ice = machine.share_dir(id(&share)).join("ice.json");
+
+    // Explicit --share by id and by name both target the share, not the root expose daemon.
+    for selector in [id(&share), "target-ice"] {
+        let out = machine.run(&["ice", "--share", selector, "--format", "env"]).await;
+        assert!(out.status.success(), "selector={selector}: {}", String::from_utf8_lossy(&out.stderr));
+        let env = String::from_utf8_lossy(&out.stdout);
+        assert!(env.contains(share_ice.to_str().unwrap()), "selector={selector}: {env}");
+    }
+
+    // Unknown --share fails instead of returning the root expose daemon's ICE config.
+    let unknown = machine.run(&["ice", "--share", "no-such-share", "--format", "env"]).await;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown share"));
+
+    // Plain `tunnel ice` (without --share) still targets the root expose daemon.
+    let root_out = machine.run(&["ice", "--format", "env"]).await;
+    assert!(root_out.status.success(), "{}", String::from_utf8_lossy(&root_out.stderr));
+    let root_env = String::from_utf8_lossy(&root_out.stdout);
+    assert!(!root_env.contains(share_ice.to_str().unwrap()), "plain ice should use root: {root_env}");
+
+    assert!(machine.run(&["stop"]).await.status.success());
+    assert!(machine.run(&["unshare", "--all"]).await.status.success());
+}

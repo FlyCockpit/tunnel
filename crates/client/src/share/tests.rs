@@ -486,3 +486,136 @@ async fn shared_deletion_api_error_keeps_state_and_success_removes_it() {
     }
     std::fs::remove_dir_all(&paths.dir).unwrap();
 }
+
+#[tokio::test]
+async fn ice_paths_resolves_explicit_share_even_with_root_or_legacy_daemon() {
+    use std::path::PathBuf;
+    let dir = PathBuf::from(format!("/tmp/tn-ice-{:x}", rand::random::<u32>()));
+    crate::paths::ensure_private_dir(&dir).unwrap();
+    let root = Paths::at(dir.clone());
+    let shares = root.shares_dir().unwrap();
+    let share_dir = shares.join("share11111");
+    crate::paths::ensure_private_dir(&shares).unwrap();
+    crate::paths::ensure_private_dir(&share_dir).unwrap();
+    let share_paths = Paths::at(share_dir.clone()).for_share();
+    let share = Shared {
+        tunnel_id: "share11111".into(),
+        api: "http://127.0.0.1:1".into(),
+        token: Some("tntun_share11111".into()),
+        name: Some("alpha".into()),
+        expires_at: i64::MAX,
+        ..Shared::default()
+    };
+    write_atomic(&shared_path(&share_paths), &serde_json::to_vec(&share).unwrap(), 0o600).unwrap();
+
+    // Case 1: Root has an active expose daemon (state.json + live socket).
+    Persisted {
+        server: "ws://127.0.0.1:1".into(),
+        token: "tntun_expose0000".into(),
+        tunnel_id: Some("expose0000".into()),
+        ..Persisted::default()
+    }
+    .save(&root.state_file)
+    .unwrap();
+    let _stops = status_daemon(&root, "expose0000", true).await;
+
+    let by_id = super::ice_paths(root.clone(), Some("share11111")).await.unwrap();
+    assert_eq!(by_id.dir, share_dir);
+    assert!(by_id.is_share());
+    let by_name = super::ice_paths(root.clone(), Some("alpha")).await.unwrap();
+    assert_eq!(by_name.dir, share_dir);
+    assert!(by_name.is_share());
+    assert!(
+        super::ice_paths(root.clone(), Some("missing")).await.is_err(),
+        "unknown --share target must fail instead of falling back to root"
+    );
+    // Without --share, root expose daemon still wins.
+    let implicit = super::ice_paths(root.clone(), None).await.unwrap();
+    assert_eq!(implicit.dir, root.dir);
+    assert!(!implicit.is_share());
+
+    // Case 2: Stale 1.0 legacy share.json in root while root serves expose0000.
+    let legacy = Shared {
+        tunnel_id: "legacy0000".into(),
+        api: "http://127.0.0.1:1".into(),
+        token: Some("tntun_legacy0000".into()),
+        expires_at: i64::MAX,
+        ..Shared::default()
+    };
+    write_atomic(&shared_path(&root), &serde_json::to_vec(&legacy).unwrap(), 0o600).unwrap();
+    let mismatch = super::ice_paths(root.clone(), Some("legacy0000")).await.err().unwrap();
+    assert!(mismatch.to_string().contains("no longer serves share legacy0000"), "{mismatch}");
+
+    // Case 3: Root actually owns the 1.0 legacy share (with live daemon answering Status).
+    std::fs::remove_file(&root.socket).unwrap();
+    let _legacy_stops = status_daemon(&root, "legacy0000", true).await;
+    Persisted {
+        server: "ws://127.0.0.1:1".into(),
+        token: "tntun_legacy0000".into(),
+        tunnel_id: Some("legacy0000".into()),
+        ..Persisted::default()
+    }
+    .save(&root.state_file)
+    .unwrap();
+    let targeted_share = super::ice_paths(root.clone(), Some("share11111")).await.unwrap();
+    assert_eq!(targeted_share.dir, share_dir);
+    let targeted_legacy = super::ice_paths(root.clone(), Some("legacy0000")).await.unwrap();
+    assert_eq!(targeted_legacy.dir, root.dir);
+    assert!(targeted_legacy.is_share());
+    let implicit_legacy = super::ice_paths(root.clone(), None).await.unwrap();
+    assert_eq!(implicit_legacy.dir, root.dir);
+    assert!(implicit_legacy.is_share());
+
+    // Case 4: Live legacy daemon serving legacy0000 even when state.json is missing;
+    // ice_target returns the validated live connection so retrieval reuses it directly.
+    std::fs::remove_file(&root.state_file).unwrap();
+    let (live_without_state, stream) = super::ice_target(root.clone(), Some("legacy0000")).await.unwrap();
+    assert_eq!(live_without_state.dir, root.dir);
+    assert!(live_without_state.is_share());
+    let mut stream = stream.expect("validated legacy connection is reused");
+    let reused = crate::ipc::call_on(&mut stream, &Request::Status, Duration::from_secs(2)).await.unwrap();
+    assert!(matches!(reused, Some(Response::Status { status }) if status.tunnel_id.as_deref() == Some("legacy0000")));
+
+    // Case 5: Registry-only legacy entry (root share.json replaced by another share)
+    // must still validate ownership and refuse to talk to the unrelated root daemon.
+    crate::registry::Registry::save_runtime(&root, &legacy).await.unwrap();
+    std::fs::remove_file(&root.socket).unwrap();
+    let _other_stops = status_daemon(&root, "other22222", true).await;
+    let other = Shared {
+        tunnel_id: "other22222".into(),
+        api: "http://127.0.0.1:1".into(),
+        token: Some("tntun_other22222".into()),
+        expires_at: i64::MAX,
+        ..Shared::default()
+    };
+    write_atomic(&shared_path(&root), &serde_json::to_vec(&other).unwrap(), 0o600).unwrap();
+    Persisted {
+        server: "ws://127.0.0.1:1".into(),
+        token: "tntun_other22222".into(),
+        tunnel_id: Some("other22222".into()),
+        ..Persisted::default()
+    }
+    .save(&root.state_file)
+    .unwrap();
+    let switched = super::ice_paths(root.clone(), Some("legacy0000")).await.err().unwrap();
+    assert!(switched.to_string().contains("no longer serves share legacy0000"), "{switched}");
+
+    // Case 6: Registry-only legacy entry with no socket and no state.json, while
+    // root share.json now names another share, must still be refused.
+    std::fs::remove_file(&root.socket).unwrap();
+    std::fs::remove_file(&root.state_file).unwrap();
+    let offline_switched = super::ice_paths(root.clone(), Some("legacy0000")).await.err().unwrap();
+    assert!(offline_switched.to_string().contains("no longer serves share legacy0000"), "{offline_switched}");
+
+    // Case 7: Adopted legacy entry whose recorded directory differs from the
+    // current runtime root (e.g. XDG_RUNTIME_DIR changed) is still validated.
+    let new_dir = PathBuf::from(format!("/tmp/tn-ice2-{:x}", rand::random::<u32>()));
+    crate::paths::ensure_private_dir(&new_dir).unwrap();
+    let new_root = Paths::at(new_dir.clone());
+    let _other_live = status_daemon(&root, "other22222", true).await;
+    let cross_root = super::ice_paths(new_root, Some("legacy0000")).await.err().unwrap();
+    assert!(cross_root.to_string().contains("no longer serves share legacy0000"), "{cross_root}");
+    std::fs::remove_dir_all(&new_dir).unwrap();
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

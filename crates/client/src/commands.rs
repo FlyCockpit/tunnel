@@ -57,8 +57,12 @@ pub async fn status(json: bool) -> anyhow::Result<i32> {
 }
 
 pub async fn ice(format: IceFormat, fresh: bool, exec: Vec<String>, target: Option<String>) -> anyhow::Result<i32> {
-    let paths = crate::share::ice_paths(Paths::resolve()?, target.as_deref()).await?;
-    let (config, ice_file, endpoint) = match ask(&paths, Request::Ice { fresh }, false, Report::Text).await? {
+    let (paths, stream) = crate::share::ice_target(Paths::resolve()?, target.as_deref()).await?;
+    let answer = match stream {
+        Some(stream) => crate::ipc::ask_on(&paths, stream, Request::Ice { fresh }, Report::Text).await?,
+        None => ask(&paths, Request::Ice { fresh }, false, Report::Text).await?,
+    };
+    let (config, ice_file, endpoint) = match answer {
         Answer::Response(Response::Ice { ice, ice_file, ice_url, ice_token }) => {
             (ice, ice_file, ice_url.zip(ice_token))
         }
