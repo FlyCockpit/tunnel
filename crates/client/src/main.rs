@@ -60,7 +60,7 @@ enum Cmd {
     },
     /// Print the current ICE (STUN/TURN) config, or run a command with it in the environment.
     Ice {
-        /// Select a share when there is no root daemon.
+        /// Select a share by id or unique name (without --share, a root daemon wins).
         #[arg(long)]
         share: Option<String>,
         #[arg(long, value_enum, default_value_t = IceFormat::Json)]

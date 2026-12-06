@@ -1,7 +1,7 @@
 #!/bin/sh
 # Print the Homebrew formula for the tunnel client of release <version>,
 # pinning each archive's SHA-256 from that release's sha256.sum:
-#   packaging/homebrew/formula.sh 1.1.0 sha256.sum > tunnel.rb
+#   packaging/homebrew/formula.sh 1.2.0 sha256.sum > tunnel.rb
 # The release workflow attaches the result to the GitHub release and pushes
 # it to FlyCockpit/homebrew-tap as Formula/tunnel.rb.
 set -eu

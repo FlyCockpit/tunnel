@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel-client"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel-protocol"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel-server"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "argon2",

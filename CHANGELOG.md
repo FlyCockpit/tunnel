@@ -4,20 +4,7 @@ All notable changes to Tunnel are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
-
-### Fixed
-
-- Reassemble TLS ClientHello messages fragmented across multiple TLS records
-  during SNI inspection on `:443`, so large hybrid post-quantum ClientHellos
-  (X25519MLKEM768) still route TURN-over-TLS and HTTPS reliably.
-- Resolve explicit `tunnel ice --share <id|name>` targets before falling back to
-  a running `expose` or 1.0 legacy root daemon.
-- Persist `replaced` explicitly for adopted 1.0 shares and refuse to resurrect
-  an unconfirmed pre-1.1 share if its runtime state disappears before a 1.1
-  process observes it.
-- Avoid a redundant immediate `/ui/api/session` refresh when the Account page
-  mounts straight from a fresh startup, recovery, or sign-in lookup.
+## 1.2.0 - 2026-12-06
 
 ### Security
 
@@ -28,6 +15,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   They offer X25519MLKEM768 first and still accept X25519, P-256 and P-384,
   so older clients, browsers and servers connect as before. Building from
   source still needs only a C compiler (no CMake or NASM on Linux or macOS).
+
+### Fixed
+
+- Reassemble TLS ClientHello messages fragmented across multiple TLS records
+  during SNI inspection on `:443`, so large hybrid post-quantum ClientHellos
+  (X25519MLKEM768) still route TURN-over-TLS and HTTPS reliably.
+- `tunnel ice --share <id|name>` now always targets the named share even while
+  an `expose` tunnel or a 1.0 share is running (without `--share`, an `expose`
+  tunnel or 1.0 share still wins).
+- Persist `replaced` explicitly for adopted 1.0 shares and refuse to resurrect
+  an unconfirmed 1.0 share if its runtime state disappears before the upgraded
+  client confirms it.
+- Avoid a redundant immediate `/ui/api/session` refresh when the Account page
+  mounts straight from a fresh startup, recovery, or sign-in lookup.
 
 ## 1.1.0 - 2026-12-02
 
