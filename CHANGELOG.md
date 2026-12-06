@@ -6,6 +6,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## Unreleased
 
+### Fixed
+
+- Reassemble TLS ClientHello messages fragmented across multiple TLS records
+  during SNI inspection on `:443`, so large hybrid post-quantum ClientHellos
+  (X25519MLKEM768) still route TURN-over-TLS and HTTPS reliably.
+
 ### Security
 
 - Prefer hybrid post-quantum key exchange (X25519MLKEM768) for TLS. The

@@ -158,8 +158,10 @@ impl HttpsConn {
         let _ = tcp.set_nodelay(true);
 
         let webrtc = &state.config.webrtc;
-        if let (true, Some(relay)) = (webrtc.enabled, state.turn.get()) {
-            let to_turn = match sni::peek_sni(&tcp, SNI_PEEK_TIMEOUT).await? {
+        let io = if let (true, Some(relay)) = (webrtc.enabled, state.turn.get()) {
+            let local = tcp.local_addr()?;
+            let (peek, io) = sni::peek_sni(tcp, SNI_PEEK_TIMEOUT).await?;
+            let to_turn = match peek {
                 SniPeek::Sni(name) => name == hosts.turn,
                 SniPeek::NoSni => webrtc.passthrough_no_sni,
                 SniPeek::NotTls => return Ok(()),
@@ -167,16 +169,18 @@ impl HttpsConn {
             if to_turn {
                 // TURN over TLS: same certificate, no ALPN (TURN clients send none
                 // or `stun.turn`, which an h2/http1.1 list would refuse).
-                let local = tcp.local_addr()?;
-                let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, turn_acceptor.accept(tcp)).await??;
+                let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, turn_acceptor.accept(io)).await??;
                 relay.serve_stream(tls, local, peer).await;
                 drop(permit);
                 return Ok(());
             }
-        }
+            io
+        } else {
+            sni::Prefixed::empty(tcp)
+        };
 
-        let tcp = crate::admission::Held::new(tcp, permit);
-        let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await??;
+        let io = crate::admission::Held::new(io, permit);
+        let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(io)).await??;
         serve_watched(tls, ConnWatch::new(Timeouts::default()), move |req| {
             let state = state.clone();
             let hosts = hosts.clone();
