@@ -65,7 +65,7 @@ x509-parser = "0.18.1"
 stun = "0.17.3"
 # AES-256-GCM and HKDF for values sealed at rest (pepper.rs, seal.rs).
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 
 [dev-dependencies]
