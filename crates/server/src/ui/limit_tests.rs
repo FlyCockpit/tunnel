@@ -717,3 +717,86 @@ async fn server_public_permission_keeps_tunnels_public_after_user_permission_is_
         assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
     }
 }
+
+#[tokio::test]
+async fn admins_manage_services_with_csrf_and_fresh_auth() {
+    let state = state();
+    let mut owner = owner(&state).await;
+    let mut member = member(&state, &mut owner, "ann", 2).await;
+    let mut admin = admin(&state, &mut owner, "adam", 3).await;
+    let base = "/ui/api/services";
+    let unknown = "/ui/api/services/svunknown";
+    let unknown_token = "/ui/api/services/svunknown/token";
+    let new = json!({ "name": "platform", "max_tunnels": null });
+    for (method, route) in [("GET", base), ("POST", base), ("POST", unknown_token), ("DELETE", unknown)] {
+        let refused = member.call(&state, method, route, Some(new.clone())).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.body["error"]["code"], "admin_only");
+    }
+    let machine = member.call(&state, "POST", "/ui/api/machines", Some(json!({ "name": "headless" }))).await;
+    assert_eq!(machine.status, StatusCode::OK);
+    let (enrollment, _) = machine.body["login_code"].as_str().unwrap().split_once('@').unwrap();
+    let refused = bearer(&state, "GET", "/v1/tunnels", enrollment, None).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.body["error"]["code"], "unauthorized");
+    assert_eq!(refused.body["error"]["message"], "Missing or invalid token");
+    let mut bad_csrf = Browser { csrf: None, ..admin.clone() };
+    let refused = bad_csrf.call(&state, "POST", base, Some(new.clone())).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.body["error"]["code"], "csrf");
+
+    let stale = || {
+        state.db.call(|c| {
+            c.execute("UPDATE ui_sessions SET auth_at = auth_at - 3600", [])?;
+            Ok(())
+        })
+    };
+    stale().await.unwrap();
+    let refused = admin.call(&state, "POST", base, Some(new.clone())).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.body["error"]["code"], "password_required");
+    let mut codes = enable_totp(&state, &mut admin, "adam-password").await;
+    stale().await.unwrap();
+    for (method, route, body) in
+        [("POST", base, Some(new.clone())), ("POST", unknown_token, None), ("DELETE", unknown, None)]
+    {
+        let refused = admin.call(&state, method, route, body).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.body["error"]["code"], "code_required");
+    }
+    let mut new = new;
+    new["code"] = json!(codes.next());
+    let added = admin.call(&state, "POST", base, Some(new)).await;
+    assert_eq!(added.status, StatusCode::CREATED);
+    let (first, host) = added.body["connection_string"].as_str().unwrap().split_once('@').unwrap();
+    assert!(first.starts_with("tnsvc_"));
+    assert_eq!(host, state.config.api_host);
+    let listed = admin.call(&state, "GET", base, None).await;
+    let row = &listed.body["services"][0];
+    assert_eq!(row["name"], "platform");
+    let id = row["id"].as_str().unwrap();
+    let service = format!("{base}/{id}");
+    let rotate = format!("{service}/token");
+    assert_eq!(row.get("max_tunnels"), Some(&Value::Null));
+    assert!(row.get("connection_string").is_none() && row.get("token").is_none());
+    assert_eq!(bearer(&state, "GET", "/v1/tunnels", first, None).await.status, StatusCode::OK);
+
+    let rotated = admin.call(&state, "POST", &rotate, None).await;
+    assert_eq!(rotated.status, StatusCode::OK);
+    let (second, host) = rotated.body["connection_string"].as_str().unwrap().split_once('@').unwrap();
+    assert!(second.starts_with("tnsvc_") && first != second);
+    assert_eq!(host, state.config.api_host);
+    assert_eq!(bearer(&state, "GET", "/v1/tunnels", first, None).await.status, StatusCode::UNAUTHORIZED);
+    let started = bearer(&state, "POST", "/v1/tunnels", second, Some(json!({ "ttl_s": 600 }))).await;
+    assert_eq!(started.status, StatusCode::CREATED);
+    let deleted = admin.call(&state, "DELETE", &service, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(bearer(&state, "GET", "/v1/tunnels", second, None).await.status, StatusCode::UNAUTHORIZED);
+    assert!(state.db.get_tunnel(started.body["id"].as_str().unwrap().into()).await.unwrap().is_none());
+    assert_eq!(admin.call(&state, "GET", base, None).await.body["services"], json!([]));
+    let audit = admin.call(&state, "GET", "/ui/api/audit", None).await;
+    let entries = audit.body["entries"].as_array().unwrap();
+    for action in ["service_added", "service_token_rotated", "service_deleted"] {
+        assert!(entries.iter().any(|e| e["action"] == action && e["target"] == "platform"));
+    }
+}

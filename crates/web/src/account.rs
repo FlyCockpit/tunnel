@@ -185,7 +185,7 @@ pub fn Account() -> impl IntoView {
                     <h2>"Two-factor sign-in"</h2>
                     {move || recovery.get().map(|codes| view! {
                         <div class="alert alert-warning">"Save these recovery codes now; each works once and they are not shown again."</div>
-                        <div class="codes">{codes.into_iter().map(|c| view! { <span>{c}</span> }).collect_view()}</div>
+                        <Copy value=Signal::derive(move || codes.join("\n")) label="Recovery codes" secret=true />
                     })}
                     <Show when=move || user().is_some_and(|u| u.totp) fallback=move || view! {
                         {move || match setup.get() {
@@ -207,7 +207,7 @@ pub fn Account() -> impl IntoView {
                                     <form class="stack" on:submit=confirm_totp>
                                         <p class="small">"Scan this with your authenticator app, or enter the key by hand."</p>
                                         <img class="qr" src=qr alt="QR code for the authenticator app" />
-                                        <Copy value=Signal::derive(move || secret.clone()) label="Setup key" />
+                                        <Copy value=Signal::derive(move || secret.clone()) label="Setup key" secret=true />
                                         <CodeField id="totp-code" label="Code from the app" value=totp_code error=code_error />
                                         <div class="row">
                                             <button class="btn" type="submit" disabled=move || enabling.get()>"Turn on"</button>

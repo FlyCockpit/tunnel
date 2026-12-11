@@ -103,25 +103,34 @@ pub fn recovery_notice(v: &serde_json::Value) {
     }
 }
 
-/// A read-only value with a copy button.
+/// A read-only value with a copy button and optional secret masking.
 #[component]
 pub fn Copy(
     #[prop(into)] value: Signal<String>,
     #[prop(optional)] label: &'static str,
     #[prop(optional)] id: Option<String>,
+    #[prop(optional)] secret: bool,
 ) -> impl IntoView {
-    let copied = RwSignal::new(false);
+    let shown = RwSignal::new(!secret);
+    let copy_status = RwSignal::new("Copy");
     let copy = move |_| {
         if let Some(w) = web_sys::window() {
-            let _ = w.navigator().clipboard().write_text(&value.get());
-            copied.set(true);
+            let write = w.navigator().clipboard().write_text(&value.get_untracked());
+            leptos::task::spawn_local(async move {
+                let copied = wasm_bindgen_futures::JsFuture::from(write).await.is_ok();
+                copy_status.set(if copied { "Copied" } else { "Copy failed" });
+            });
         }
     };
     view! {
-        <div class="copy" aria-label=label>
-            <code class="secret">{move || value.get()}</code>
-            // Not a submit: a Copy inside a form (Machines) must not send it.
-            <button id=id class="btn btn-ghost btn-sm" type="button" on:click=copy>{move || if copied.get() { "Copied" } else { "Copy" }}</button>
+        <div class="copy" role="group" aria-label=label>
+            <code class="secret">{move || if shown.get() { value.get() } else { "••••••••".into() }}</code>
+            {secret.then(|| view! {
+                <button class="btn btn-ghost btn-sm" type="button" aria-expanded=move || shown.get().to_string()
+                    on:click=move |_| shown.update(|s| *s = !*s)>{move || if shown.get() { "Hide" } else { "Show" }}</button>
+            })}
+            // A Copy inside a form (Machines) must not submit it.
+            <button id=id class="btn btn-ghost btn-sm" type="button" aria-live="polite" on:click=copy>{copy_status}</button>
         </div>
     }
 }
@@ -401,6 +410,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_field_masks_secret_text_but_copies_the_original() {
+        let component = source_body(include_str!("ui.rs"), "Copy");
+        assert!(component.contains("let shown = RwSignal::new(!secret);"));
+        assert!(component.contains(r#"if shown.get() { value.get() } else { "••••••••".into() }"#));
+        assert!(component.contains("clipboard().write_text(&value.get_untracked())"));
+        assert!(component.contains("shown.update(|s| *s = !*s)"));
+    }
+
+    #[test]
+    fn issued_credentials_use_the_masked_copy_field() {
+        for (source, labels) in [
+            (include_str!("pages.rs"), &["Access link", "Invite link", "Login code", "Reset link"][..]),
+            (include_str!("account.rs"), &["Recovery codes", "Setup key"][..]),
+            (include_str!("services.rs"), &["Service connection string"][..]),
+        ] {
+            for label in labels {
+                assert!(source.contains(&format!(r#"label="{label}" secret=true"#)), "{label} must start masked");
+            }
+        }
+    }
+
+    #[test]
     fn deferred_focus_and_writes_tolerate_a_disposed_owner() {
         let owner = Owner::new();
         let (alive, stored, error) = owner
@@ -485,7 +516,8 @@ mod tests {
     fn copy_never_submits_its_form() {
         let src = include_str!("ui.rs").split("#[cfg(test)]").next().unwrap();
         let copy = &src[src.find("pub fn Copy").unwrap()..src.find("pub fn ErrorBox").unwrap()];
-        assert!(copy.contains(r#"<button id=id class="btn btn-ghost btn-sm" type="button" on:click=copy>"#), "{copy}");
+        let button = copy.lines().find(|line| line.contains("on:click=copy")).expect("copy button");
+        assert!(button.contains(r#"type="button""#), "{button}");
     }
 
     #[test]

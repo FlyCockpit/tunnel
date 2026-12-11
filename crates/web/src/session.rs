@@ -23,6 +23,15 @@ thread_local! {
     static LOOKUPS: RefCell<Lookups> = RefCell::new(Lookups::default());
 }
 
+/// Held by the app so a credential arriving after SPA navigation is still available.
+#[derive(Clone, Default)]
+pub(crate) enum CredentialIssue {
+    #[default]
+    Idle,
+    Pending,
+    Issued(String),
+}
+
 /// The order of lookups, their scheduled retry and a waiting sign-out.
 #[derive(Debug, Default)]
 struct Lookups {
@@ -153,6 +162,20 @@ pub fn retry(problem: &Problem) {
     }
 }
 
+/// A retained credential can be displayed after a fresh answer for the same sign-in.
+pub(crate) async fn verify_credential_session() -> bool {
+    let c = ctx();
+    let token = move || {
+        c.session.with_untracked(|s| {
+            s.as_ref()
+                .filter(|s| s.user.as_ref().is_some_and(crate::types::User::is_admin))
+                .and_then(|s| s.csrf.clone())
+        })
+    };
+    let Some(expected) = token() else { return false };
+    matches!(ask().await, Asked::Answered) && token().as_ref() == Some(&expected)
+}
+
 /// Re-read `/ui/api/session` where who is signed in did not knowingly change
 /// (a page load, a setting changed).
 pub async fn refresh_session() {
@@ -179,6 +202,7 @@ pub async fn session_changed() {
     // The account shown is not the one signed in any more: nobody is shown,
     // and its token is not sent, while the answer is on its way.
     api::set_csrf(None);
+    c.service_credential.set(CredentialIssue::Idle);
     // Shown from a definite answer, or (the first lookup failed) from the hint.
     if c.session.with_untracked(|s| shows_someone(s.as_ref())) || boot::remembered() {
         boot::remember(None);
@@ -211,6 +235,11 @@ async fn ask() -> Asked {
                 return Asked::Stale;
             };
             c.problem.set(None);
+            if auth_changed
+                || c.session.with_untracked(|cur| cur.as_ref().and_then(|cur| cur.csrf.as_ref()) != s.csrf.as_ref())
+            {
+                c.service_credential.set(CredentialIssue::Idle);
+            }
             api::set_csrf(s.csrf.clone());
             // The next first paint shows the same, signed in or out.
             boot::remember(Some(&s));
@@ -286,6 +315,7 @@ fn start_afresh() {
     // the old account back while the start page loads.
     LOOKUPS.with_borrow_mut(Lookups::change);
     api::set_csrf(None);
+    ctx().service_credential.set(CredentialIssue::Idle);
     boot::remember(None);
     // Nor its page and nav, if the start page is slow to come.
     ctx().session.set(None);

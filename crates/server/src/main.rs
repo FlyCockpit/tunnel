@@ -119,9 +119,9 @@ enum ServiceCmd {
     /// Create a service and print its token once (or write it to --token-file).
     Add {
         name: String,
-        /// Live tunnels it may own at once (1..=10000).
-        #[arg(long)]
-        max_tunnels: u32,
+        /// Live tunnels it may own at once (1..=10000, or unlimited).
+        #[arg(long, default_value = "unlimited", value_parser = cli::parse_service_quota)]
+        max_tunnels: cli::ServiceQuota,
         /// Write the token to this new file (mode 0600) instead of printing it.
         #[arg(long)]
         token_file: Option<PathBuf>,
@@ -131,8 +131,8 @@ enum ServiceCmd {
     /// Change a service's live-tunnel quota.
     Set {
         name: String,
-        #[arg(long)]
-        max_tunnels: u32,
+        #[arg(long, value_parser = cli::parse_service_quota)]
+        max_tunnels: cli::ServiceQuota,
     },
     /// Replace a service's token; the old one stops working at once.
     Rotate {
@@ -314,11 +314,11 @@ async fn main() -> anyhow::Result<()> {
             cli::client_rename(&config, &name, &new_name).await
         }
         Cmd::Service { cmd: ServiceCmd::Add { name, max_tunnels, token_file } } => {
-            cli::service_add(&config, &name, max_tunnels, token_file.as_deref()).await
+            cli::service_add(&config, &name, max_tunnels.0, token_file.as_deref()).await
         }
         Cmd::Service { cmd: ServiceCmd::List } => cli::service_list(&config).await,
         Cmd::Service { cmd: ServiceCmd::Set { name, max_tunnels } } => {
-            cli::service_set(&config, &name, max_tunnels).await
+            cli::service_set(&config, &name, max_tunnels.0).await
         }
         Cmd::Service { cmd: ServiceCmd::Rotate { name, token_file } } => {
             cli::service_rotate(&config, &name, token_file.as_deref()).await

@@ -10,6 +10,7 @@ use crate::api::{self, ApiError};
 use crate::auth::{InvitePage, SignIn};
 use crate::email::MailStatus;
 use crate::limits::{FocusAt, LimitsEditor};
+use crate::services::Services;
 use crate::types::*;
 use crate::ui::{
     CodeField, Copy, Empty, ErrorBox, bytes, duration_text, field_refused, focus_id, focus_later, relative, run,
@@ -476,7 +477,7 @@ fn Links(tunnel: Tunnel) -> impl IntoView {
             {move || minted.get().map(|url| view! {
                 <div class="stack">
                     <p class="small">"Give this link only to the person it is for. It is shown once."</p>
-                    <Copy value=Signal::derive(move || url.clone()) label="Access link" id=copy_id.get_value() />
+                    <Copy value=Signal::derive(move || url.clone()) label="Access link" secret=true id=copy_id.get_value() />
                 </div>
             })}
             {move || {
@@ -699,8 +700,9 @@ fn Machines(admin: bool) -> impl IntoView {
                         <CodeField id="machine-password" label="Your password" value=password error=password_error password=true />
                     </Show>
                     {move || login_code.get().map(|(_, c)| view! {
+                        <p class="small">"Save this login code now. It is shown only once and expires in 15 minutes."</p>
                         <p class="small">"On that machine run " <code>"tunnel login"</code> " and paste:"</p>
-                        <Copy value=Signal::derive(move || c.clone()) label="Login code" />
+                        <Copy value=Signal::derive(move || c.clone()) label="Login code" secret=true />
                     })}
                 </form>
             </div>
@@ -977,7 +979,6 @@ impl RowShape {
 fn Users(me: User) -> impl IntoView {
     let users = RwSignal::new(Vec::<UserRow>::new());
     let invites = RwSignal::new(Vec::<Invite>::new());
-    let services = RwSignal::new(Vec::<Value>::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let role = RwSignal::new("member".to_string());
@@ -995,7 +996,7 @@ fn Users(me: User) -> impl IntoView {
     let saving_limits = RwSignal::new(false);
     // Loading the lists does not disable the invite button (only a submit in flight does).
     let loading = RwSignal::new(false);
-    // The three lists appear together once all are fetched (`listed`), so
+    // The user and invite lists appear together once fetched (`listed`), so
     // they never push each other down while the page loads.
     let listed = RwSignal::new(false);
     // Only the latest reload shows its lists: an older one that returns later
@@ -1008,7 +1009,6 @@ fn Users(me: User) -> impl IntoView {
         run(error, loading, async move {
             let u = api::get("/ui/api/users").await;
             let i = api::get("/ui/api/invites").await;
-            let s = api::get("/ui/api/services").await;
             if generation.try_get_value() != Some(this) {
                 return Ok(());
             }
@@ -1021,11 +1021,8 @@ fn Users(me: User) -> impl IntoView {
             if let Ok(i) = &i {
                 invites.set(serde_json::from_value(i["invites"].clone()).unwrap_or_default());
             }
-            if let Ok(s) = &s {
-                services.set(serde_json::from_value(s["services"].clone()).unwrap_or_default());
-            }
             listed.set(true);
-            u.and(i).and(s).map(|_| ())
+            u.and(i).map(|_| ())
         });
     };
     load();
@@ -1103,7 +1100,7 @@ fn Users(me: User) -> impl IntoView {
                         Some(to) => format!("Mailed to {to}; signing up with it confirms the address. You can also copy the link; it works once, for 7 days."),
                         None => "Send this link to the person you invite; it works once, for 7 days.".to_string(),
                     }}</p>
-                    <Copy value=Signal::derive(move || u.clone()) label="Invite link" />
+                    <Copy value=Signal::derive(move || u.clone()) label="Invite link" secret=true />
                 })}
             </form>
             <div id=NOTICE_ID role="status" tabindex="-1">{move || notice.get().map(|n| view! { <div class="alert alert-success">{n}</div> })}</div>
@@ -1291,23 +1288,7 @@ fn Users(me: User) -> impl IntoView {
                     </tbody>
                 </table>
             </div>
-            <div class="card stack">
-                <h2>"Service credentials"</h2>
-                <p class="muted small">"API-only credentials for platforms (created with " <code>"tunnel-server service add"</code> "). Member limits do not apply to them."</p>
-                {move || {
-                    let list = services.get();
-                    if list.is_empty() { view! { <p class="muted small">"None."</p> }.into_any() } else {
-                        view! { <table class="table table-stack">
-                            <thead><tr><th>"Name"</th><th>"Tunnels"</th><th>"Last used"</th></tr></thead>
-                            <tbody>{list.into_iter().map(|s| view! { <tr>
-                                <td class="cell-main">{s["name"].as_str().unwrap_or_default().to_string()}</td>
-                                <td data-label="Tunnels">{format!("{} / {}", s["tunnels"], s["max_tunnels"])}</td>
-                                <td data-label="Last used">{s["last_used_at"].as_i64().map(relative).unwrap_or_else(|| "never".into())}</td>
-                            </tr> }).collect_view()}</tbody>
-                        </table> }.into_any()
-                    }
-                }}
-            </div>
+            <Services />
             </div>
         </div>
     }
@@ -1424,7 +1405,7 @@ where
                         Some(to) => format!("Mailed to {to}. You can also hand it over: it works once, within an hour, and is a credential."),
                         None => format!("Send this link to {name1}; it works once, within an hour, and is a credential."),
                     }}</p>
-                    <Copy value=Signal::derive(move || u.clone()) label="Reset link" id=copy_id.get_value() />
+                    <Copy value=Signal::derive(move || u.clone()) label="Reset link" secret=true id=copy_id.get_value() />
                     <div><button class="btn btn-outline btn-sm" type="button" on:click={
                         let close = close.clone();
                         move |_| close()

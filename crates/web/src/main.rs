@@ -11,6 +11,7 @@ mod device;
 mod email;
 mod limits;
 mod pages;
+mod services;
 mod session;
 mod theme;
 mod types;
@@ -29,6 +30,7 @@ pub struct Ctx {
     pub session: RwSignal<Option<SessionInfo>>,
     pub path: RwSignal<String>,
     pub notice: RwSignal<Option<String>>,
+    service_credential: RwSignal<session::CredentialIssue>,
     /// A session lookup or sign-out that failed, shown by the shell with
     /// what to do; cleared by the next answer.
     pub problem: RwSignal<Option<session::Problem>>,
@@ -68,6 +70,7 @@ fn App() -> impl IntoView {
         session: RwSignal::new(None),
         path: RwSignal::new(location_path()),
         notice: RwSignal::new(None),
+        service_credential: RwSignal::new(session::CredentialIssue::Idle),
         problem: RwSignal::new(None),
     };
     CTX.with(|cell| {

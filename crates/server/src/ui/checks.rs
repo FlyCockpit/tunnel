@@ -146,25 +146,34 @@ pub(super) async fn require_fresh_auth(state: &AppState, s: &Signed, code: Optio
     Ok(())
 }
 
-/// Both browser approval and headless enrollment mint a permanent machine
-/// login, so stale sessions must confirm a factor even without TOTP.
-pub(super) async fn require_machine_auth(
+pub(super) enum CredentialKind {
+    Machine,
+    Service,
+}
+
+/// Persistent credentials require fresh authentication even without TOTP.
+pub(super) async fn require_credential_auth(
     state: &AppState,
     s: &Signed,
     code: Option<&str>,
     password: Option<&str>,
+    kind: CredentialKind,
 ) -> ApiResult<()> {
     if s.user().totp || now() - s.session.auth_at <= REAUTH_S {
         return require_fresh_auth(state, s, code).await;
     }
-    let password = password.ok_or_else(|| {
-        ApiError::new(StatusCode::UNAUTHORIZED, "password_required", "Enter your password to approve the machine.")
-    })?;
+    let (prompt, target) = match kind {
+        CredentialKind::Machine => ("Enter your password to approve the machine.", "machine enrollment password"),
+        CredentialKind::Service => {
+            ("Enter your password to manage the service credential.", "service credential password")
+        }
+    };
+    let password = password.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "password_required", prompt))?;
     match check_password(state, &s.user().id, password).await {
         Ok(epoch) if epoch == s.session.auth_epoch => {}
         Ok(_) => return Err(changed_meanwhile()),
         Err(mut e) => {
-            audit(state, Some(&s.user().id), "login_failed", Some("machine enrollment password".into()), &s.ctx).await;
+            audit(state, Some(&s.user().id), "login_failed", Some(target.into()), &s.ctx).await;
             if e.code == "invalid_password" {
                 e.message = "Wrong password.".into();
             }

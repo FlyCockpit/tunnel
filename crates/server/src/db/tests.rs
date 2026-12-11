@@ -808,27 +808,43 @@ async fn tunnel_for_deleted_client_is_not_created() {
 #[tokio::test]
 async fn service_quota_counts_live_tunnels_and_delete_expires_them() {
     let (db, path) = temp_db();
-    db.create_service("sv1".into(), "wssp".into(), "svc-hash".into(), 2).await.unwrap().unwrap();
-    assert!(db.create_service("sv2".into(), "wssp".into(), "other".into(), 2).await.unwrap().is_none());
-    assert_eq!(db.service_by_token_hash("svc-hash".into()).await.unwrap(), Some(("sv1".into(), "wssp".into())));
+    db.call(|c| {
+        c.execute(
+            "INSERT INTO services (id, name, token_hash, max_tunnels, created_at) VALUES ('sv1', 'wssp', 'svc-hash', 2, 0)",
+            [],
+        )?;
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        crate::services::by_token_hash(&db, "svc-hash".into()).await.unwrap(),
+        Some(("sv1".into(), "wssp".into()))
+    );
     // The client default (1 here) does not apply to services.
     db.create_tunnel(new_tunnel("aaaaaaaaaa", Some("sv1"), now() + 600), 1).await.unwrap().unwrap();
     db.create_tunnel(new_tunnel("bbbbbbbbbb", Some("sv1"), now() - 1), 1).await.unwrap().unwrap();
     db.create_tunnel(new_tunnel("cccccccccc", Some("sv1"), now() + 600), 1).await.unwrap().unwrap();
     let over = db.create_tunnel(new_tunnel("dddddddddd", Some("sv1"), now() + 600), 1).await;
     assert!(over.unwrap_err().is::<TunnelQuotaExceeded>());
-    assert!(db.set_service_quota("wssp".into(), 3).await.unwrap());
+    assert!(crate::services::set_quota(&db, "wssp", Some(3)).await.is_ok());
     db.create_tunnel(new_tunnel("dddddddddd", Some("sv1"), now() + 600), 1).await.unwrap().unwrap();
-    let listed = db.list_services(None, None).await.unwrap();
-    assert_eq!((listed[0].max_tunnels, listed[0].tunnels), (3, 3));
+    let listed = crate::services::list(&db, None, None).await.unwrap();
+    assert_eq!((listed[0].max_tunnels, listed[0].tunnels), (Some(3), 3));
 
-    let mut ended = db.delete_service("wssp".into()).await.unwrap().unwrap();
+    let mut ended = crate::services::delete_record(&db, crate::services::ServiceTarget::Name("wssp".into()), None)
+        .await
+        .unwrap()
+        .unwrap();
     ended.sort();
     assert_eq!(ended, ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd"]);
     assert!(db.get_tunnel("aaaaaaaaaa".into()).await.unwrap().unwrap().is_expired());
-    assert!(db.service_by_token_hash("svc-hash".into()).await.unwrap().is_none());
+    assert!(crate::services::by_token_hash(&db, "svc-hash".into()).await.unwrap().is_none());
     assert!(db.create_tunnel(new_tunnel("eeeeeeeeee", Some("sv1"), now() + 600), 1).await.unwrap().is_none());
-    assert!(db.delete_service("wssp".into()).await.unwrap().is_none());
+    assert!(
+        crate::services::delete_record(&db, crate::services::ServiceTarget::Name("wssp".into()), None)
+            .await
+            .unwrap()
+            .is_none()
+    );
     drop(db);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -987,7 +1003,7 @@ fn fresh_schema_is_versioned_and_reopens() {
     {
         let conn = db.conn.lock().unwrap();
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
         check_schema(&conn, SCHEMA_VERSION).unwrap();
         for table in ["gate_grant_links", "gate_grant_logins"] {
             let required: bool = conn
@@ -1500,7 +1516,7 @@ fn version_two_upgrade_preserves_rows_and_refuses_wrong_shapes() {
     drop(c);
     let db = Db::open(&path).unwrap();
     let c = db.conn.lock().unwrap();
-    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 3);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), SCHEMA_VERSION);
     check_schema(&c, SCHEMA_VERSION).unwrap();
     for table in ["users", "clients", "tunnels", "access_links"] {
         assert_eq!(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -1513,4 +1529,32 @@ fn version_two_upgrade_preserves_rows_and_refuses_wrong_shapes() {
     drop(c);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn version_three_service_quota_upgrade_preserves_credentials_and_limits() {
+    let mut c = Connection::open_in_memory().unwrap();
+    for schema in &SCHEMAS[..2] {
+        c.execute_batch(schema).unwrap();
+    }
+    c.pragma_update(None, "user_version", 3).unwrap();
+    c.execute("INSERT INTO services VALUES ('sv1', 'platform', 'hash', 7, 100, 200)", []).unwrap();
+    let tx = c.transaction().unwrap();
+    prepare(&tx).unwrap();
+    tx.commit().unwrap();
+    let row = c
+        .query_row("SELECT * FROM services", [], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(row, ("sv1".into(), "platform".into(), "hash".into(), 7, 100, 200));
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), SCHEMA_VERSION);
+    assert_eq!(c.execute("UPDATE services SET max_tunnels = NULL WHERE id = 'sv1'", []).unwrap(), 1);
 }

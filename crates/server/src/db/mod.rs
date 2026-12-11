@@ -14,15 +14,15 @@ use crate::role::Role;
 use crate::tokens::now;
 
 /// Moved on whenever the schema does, so that an older build refuses the
-/// database rather than misreading it (2: sign-in reset links, 3: user settings).
-pub const SCHEMA_VERSION: i32 = 3;
+/// database rather than misreading it.
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// `expires_at` of a tunnel that never expires (9999-12-31T23:59:59Z): every
 /// expiry check (`expires_at > now`, the sweep) keeps working unchanged.
 pub const NEVER_EXPIRES: i64 = 253_402_300_799;
 
 /// Version 2 (1.0), then what each later version adds.
-const SCHEMAS: &[&str] = &[
+pub(crate) const SCHEMAS: &[&str] = &[
     r#"
 CREATE TABLE tunnels (
     id           TEXT PRIMARY KEY,
@@ -267,6 +267,8 @@ CREATE TABLE user_settings (
     gate_owner_link INTEGER NOT NULL DEFAULT 1
 );
 "#,
+    // Bundled SQLite supports dropping a NOT NULL constraint in place.
+    "ALTER TABLE services ALTER max_tunnels DROP NOT NULL;",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -463,13 +465,13 @@ impl OwnerRules {
 /// `None` if the owner is gone or its user is disabled.
 fn owner_rules(tx: &rusqlite::Transaction<'_>, owner: &str, policy: Policy) -> anyhow::Result<Option<OwnerRules>> {
     use crate::limits::{Kind, Setting};
-    let service: Option<u32> =
+    let service: Option<Option<u32>> =
         tx.query_row("SELECT max_tunnels FROM services WHERE id = ?1", params![owner], |r| r.get(0)).optional()?;
     if let Some(max) = service {
         return Ok(Some(OwnerRules {
             public: policy.allow_all_public,
             ttl_s: Some(policy.defaults.max_tunnel_ttl_s),
-            service_max: Some(max),
+            service_max: max,
             account: None,
         }));
     }
@@ -526,17 +528,6 @@ pub struct NewAccessLink {
 /// twice (a retry on a new connection, a duplicated navigation); without
 /// this the tab shows the second answer, the sign-in form.
 pub const OWNER_LINK_RETRY_S: i64 = 10;
-
-/// A service credential.
-#[derive(Debug, Clone)]
-pub struct ServiceRow {
-    pub name: String,
-    pub max_tunnels: u32,
-    pub created_at: i64,
-    pub last_used_at: Option<i64>,
-    /// Unexpired tunnels it created.
-    pub tunnels: i64,
-}
 
 /// An enrolled machine.
 #[derive(Debug, Clone)]
@@ -672,7 +663,7 @@ pub(crate) fn check_schema(c: &Connection, version: i32) -> anyhow::Result<()> {
     )
 }
 
-/// Create the schema, or upgrade a version 2 database, in the caller's transaction.
+/// Create or upgrade the schema in the caller's transaction.
 fn prepare(c: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
     let objects: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
     if objects == 0 {
@@ -683,15 +674,17 @@ fn prepare(c: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
     } else {
         let version: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
         anyhow::ensure!(
-            matches!(version, 2 | SCHEMA_VERSION),
+            (2..=SCHEMA_VERSION).contains(&version),
             "unsupported database schema version {version}; this build needs schema version {SCHEMA_VERSION}"
         );
         check_schema(c, version)?;
-        if version == 2 {
-            c.execute_batch(SCHEMAS[1])?;
+        if version < SCHEMA_VERSION {
+            for sql in &SCHEMAS[(version - 1) as usize..] {
+                c.execute_batch(sql)?;
+            }
+            check_schema(c, SCHEMA_VERSION)?;
             c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        check_schema(c, SCHEMA_VERSION)?;
     }
     Ok(())
 }
@@ -886,19 +879,22 @@ impl Db {
                     return Err(PublicNotAllowed.into());
                 }
                 rules.check_expiry(t.expires_at, created)?;
-                let live: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM tunnels WHERE client_id = ?1 AND expires_at > ?2",
-                    params![owner, created],
-                    |r| r.get(0),
-                )?;
-                match rules.service_max {
-                    Some(limit) if live >= i64::from(limit) => {
-                        return Err(TunnelQuotaExceeded::Service { limit }.into());
+                let quota = rules
+                    .service_max
+                    .map(|limit| (limit, TunnelQuotaExceeded::Service { limit }))
+                    .or_else(|| rules.account.map(|_| {
+                        let limit = max_tunnels_per_client;
+                        (limit, TunnelQuotaExceeded::Machine { limit })
+                    }));
+                if let Some((limit, exceeded)) = quota {
+                    let live: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM tunnels WHERE client_id = ?1 AND expires_at > ?2",
+                        params![owner, created],
+                        |r| r.get(0),
+                    )?;
+                    if live >= i64::from(limit) {
+                        return Err(exceeded.into());
                     }
-                    None if live >= i64::from(max_tunnels_per_client) => {
-                        return Err(TunnelQuotaExceeded::Machine { limit: max_tunnels_per_client }.into());
-                    }
-                    _ => {}
                 }
                 if rules.account.is_some() {
                     user_id = Some(
@@ -1564,121 +1560,6 @@ impl Db {
             tx.execute("DELETE FROM clients WHERE id = ?1", params![id])?;
             tx.commit()?;
             Ok(tunnels)
-        })
-        .await
-    }
-
-    // --------------------------------------------------------------- services
-
-    /// New service `name` holding `token_hash`. `None` if the name is taken.
-    pub async fn create_service(
-        &self,
-        id: String,
-        name: String,
-        token_hash: String,
-        max_tunnels: u32,
-    ) -> anyhow::Result<Option<ServiceRow>> {
-        self.call(move |c| {
-            let t = now();
-            let inserted = c.execute(
-                "INSERT INTO services (id, name, token_hash, max_tunnels, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(name) DO NOTHING",
-                params![id, name, token_hash, max_tunnels, t],
-            )?;
-            Ok((inserted == 1).then_some(ServiceRow {
-                name,
-                max_tunnels,
-                created_at: t,
-                last_used_at: None,
-                tunnels: 0,
-            }))
-        })
-        .await
-    }
-
-    /// The service holding `token_hash`, recording use at most once a minute.
-    pub async fn service_by_token_hash(&self, token_hash: String) -> anyhow::Result<Option<(String, String)>> {
-        self.call(move |c| {
-            let t = now();
-            let found: Option<(String, String)> = c
-                .query_row("SELECT id, name FROM services WHERE token_hash = ?1", params![token_hash], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?;
-            if let Some((id, _)) = &found {
-                c.execute(
-                    "UPDATE services SET last_used_at = ?2 WHERE id = ?1 AND (last_used_at IS NULL OR last_used_at < ?2 - 60)",
-                    params![id, t],
-                )?;
-            }
-            Ok(found)
-        })
-        .await
-    }
-
-    /// Ascending name keyset page (all services when `limit` is `None`).
-    pub async fn list_services(&self, cursor: Option<String>, limit: Option<u32>) -> anyhow::Result<Vec<ServiceRow>> {
-        self.call(move |c| {
-            let mut values = vec![Value::Integer(now())];
-            let mut sql = "SELECT s.name, s.max_tunnels, s.created_at, s.last_used_at,
-                        (SELECT COUNT(*) FROM tunnels t WHERE t.client_id = s.id AND t.expires_at > ?1)
-                 FROM services s"
-                .to_string();
-            if let Some(cursor) = cursor {
-                values.push(Value::Text(cursor));
-                sql.push_str(&format!(" WHERE s.name > ?{}", values.len()));
-            }
-            sql.push_str(" ORDER BY s.name");
-            if let Some(limit) = limit {
-                values.push(Value::Integer(i64::from(limit) + 1));
-                sql.push_str(&format!(" LIMIT ?{}", values.len()));
-            }
-            let mut stmt = c.prepare(&sql)?;
-            Ok(stmt
-                .query_map(params_from_iter(values), |r| {
-                    Ok(ServiceRow {
-                        name: r.get(0)?,
-                        max_tunnels: r.get(1)?,
-                        created_at: r.get(2)?,
-                        last_used_at: r.get(3)?,
-                        tunnels: r.get(4)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?)
-        })
-        .await
-    }
-
-    /// Set a service's live-tunnel quota. Tunnels above a lowered quota keep
-    /// running; new ones are refused until the count drops below it.
-    pub async fn set_service_quota(&self, name: String, max_tunnels: u32) -> anyhow::Result<bool> {
-        self.call(move |c| {
-            Ok(c.execute("UPDATE services SET max_tunnels = ?2 WHERE name = ?1", params![name, max_tunnels])? == 1)
-        })
-        .await
-    }
-
-    /// Replace a service's token; the old one stops working at once.
-    pub async fn rotate_service_token(&self, name: String, token_hash: String) -> anyhow::Result<bool> {
-        self.call(move |c| {
-            Ok(c.execute("UPDATE services SET token_hash = ?2 WHERE name = ?1", params![name, token_hash])? == 1)
-        })
-        .await
-    }
-
-    /// Delete service `name` and expire its tunnels (see [`Db::delete_client`]).
-    pub async fn delete_service(&self, name: String) -> anyhow::Result<Option<Vec<String>>> {
-        self.call(move |c| {
-            let tx = c.transaction()?;
-            let id: Option<String> =
-                tx.query_row("SELECT id FROM services WHERE name = ?1", params![name], |r| r.get(0)).optional()?;
-            let Some(id) = id else {
-                return Ok(None);
-            };
-            let tunnels = expire_owner_tunnels(&tx, &id)?;
-            tx.execute("DELETE FROM services WHERE id = ?1", params![id])?;
-            tx.commit()?;
-            Ok(Some(tunnels))
         })
         .await
     }

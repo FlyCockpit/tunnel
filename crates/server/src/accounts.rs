@@ -246,6 +246,20 @@ pub enum AcceptError {
     OwnerState,
 }
 
+pub(crate) fn insert_audit(
+    c: &rusqlite::Connection,
+    user_id: Option<&str>,
+    action: &'static str,
+    target: Option<&str>,
+    ip: Option<&str>,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO audit (at, user_id, action, target, ip) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![now(), user_id, action, target, ip],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditEntry {
     pub id: i64,
@@ -1438,10 +1452,7 @@ impl Db {
         ip: Option<String>,
     ) -> anyhow::Result<()> {
         self.call(move |c| {
-            c.execute(
-                "INSERT INTO audit (at, user_id, action, target, ip) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![now(), user_id, action, target, ip],
-            )?;
+            insert_audit(c, user_id.as_deref(), action, target.as_deref(), ip.as_deref())?;
             Ok(())
         })
         .await

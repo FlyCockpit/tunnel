@@ -412,7 +412,7 @@ fn check_backup(path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("opening {}", path.display()))?;
     let version: i32 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).context("reading backup schema version")?;
     anyhow::ensure!(
-        matches!(version, 2 | crate::db::SCHEMA_VERSION),
+        (2..=crate::db::SCHEMA_VERSION).contains(&version),
         "unsupported backup schema version {version}; this build needs schema version {}",
         crate::db::SCHEMA_VERSION
     );
@@ -904,12 +904,12 @@ where
         println!("Wrote the token for service {name} to {} (mode 0600).", path.display());
     } else {
         commit(token.clone()).await?;
-        println!("Token for service {name} (shown once):");
+        println!("Connection string for service {name} (shown once):");
         println!();
-        println!("  {token}");
+        println!("  {}", crate::services::connection_string(&token, &cfg.api_host));
         println!();
     }
-    println!("Use it as the bearer token for the management API:");
+    println!("Use the bare tnsvc_ token as the bearer token for the management API:");
     println!("  TUNNEL_API=https://{}", cfg.api_host);
     println!("  TUNNEL_SERVER=wss://{}", cfg.tunnel_host);
     Ok(())
@@ -922,6 +922,7 @@ fn service_error(name: &str, e: crate::services::Error) -> anyhow::Error {
             anyhow::anyhow!("service {name} exists; `service rotate {name}` for a new token, or delete it first")
         }
         crate::services::Error::NotFound => anyhow::anyhow!("no service named {name}"),
+        crate::services::Error::SignedOut => anyhow::anyhow!("The admin session ended"),
         crate::services::Error::Other(e) => e,
     }
 }
@@ -936,10 +937,27 @@ fn open_for_write(config_path: &Path, what: &str) -> anyhow::Result<(Config, Db)
     Ok((cfg, db))
 }
 
+#[derive(Clone)]
+pub(crate) struct ServiceQuota(pub Option<u32>);
+
+pub(crate) fn parse_service_quota(value: &str) -> Result<ServiceQuota, String> {
+    let quota = if value == "unlimited" {
+        None
+    } else {
+        Some(value.parse().map_err(|_| "Expected a tunnel count from 1 to 10000, or unlimited")?)
+    };
+    crate::services::validate_quota(quota).map_err(|e| service_error("", e).to_string())?;
+    Ok(ServiceQuota(quota))
+}
+
+fn service_quota_label(quota: Option<u32>) -> String {
+    quota.map_or_else(|| "Unlimited".into(), |n| n.to_string())
+}
+
 pub async fn service_add(
     config_path: &Path,
     name: &str,
-    max_tunnels: u32,
+    max_tunnels: Option<u32>,
     token_file: Option<&Path>,
 ) -> anyhow::Result<()> {
     crate::services::validate_new(name, max_tunnels).map_err(|e| service_error(name, e))?;
@@ -947,14 +965,17 @@ pub async fn service_add(
     let result = issue_service_token(&cfg, name, token_file, |token| {
         let db = &db;
         async move {
-            crate::services::add(db, name, max_tunnels, &token).await.map(drop).map_err(|e| service_error(name, e))
+            crate::services::add(db, name, max_tunnels, &token, None)
+                .await
+                .map(drop)
+                .map_err(|e| service_error(name, e))
         }
     })
     .await;
     drop(db);
     restore_ownership(config_path, &cfg)?;
     result?;
-    println!("Service {name} may own up to {max_tunnels} live tunnels.");
+    println!("Service {name} live-tunnel limit: {}.", service_quota_label(max_tunnels));
     Ok(())
 }
 
@@ -962,7 +983,11 @@ pub async fn service_rotate(config_path: &Path, name: &str, token_file: Option<&
     let (cfg, db) = open_for_write(config_path, "service rotate")?;
     let result = issue_service_token(&cfg, name, token_file, |token| {
         let db = &db;
-        async move { crate::services::rotate(db, name, &token).await.map_err(|e| service_error(name, e)) }
+        async move {
+            crate::services::rotate(db, crate::services::ServiceTarget::Name(name.into()), &token, None)
+                .await
+                .map_err(|e| service_error(name, e))
+        }
     })
     .await;
     drop(db);
@@ -972,13 +997,13 @@ pub async fn service_rotate(config_path: &Path, name: &str, token_file: Option<&
     Ok(())
 }
 
-pub async fn service_set(config_path: &Path, name: &str, max_tunnels: u32) -> anyhow::Result<()> {
+pub async fn service_set(config_path: &Path, name: &str, max_tunnels: Option<u32>) -> anyhow::Result<()> {
     let (cfg, db) = open_for_write(config_path, "service set")?;
     let result = crate::services::set_quota(&db, name, max_tunnels).await;
     drop(db);
     restore_ownership(config_path, &cfg)?;
     result.map_err(|e| service_error(name, e))?;
-    println!("Service {name} may now own up to {max_tunnels} live tunnels.");
+    println!("Service {name} live-tunnel limit: {}.", service_quota_label(max_tunnels));
     Ok(())
 }
 
@@ -986,25 +1011,25 @@ pub async fn service_list(config_path: &Path) -> anyhow::Result<()> {
     let cfg = Config::load(config_path)?;
     check_privileged_data_dir(&cfg)?;
     let db = Db::open_configured(&cfg)?;
-    let services = db.list_services(None, None).await;
+    let services = crate::services::list(&db, None, None).await;
     drop(db);
     restore_ownership(config_path, &cfg)?;
     let services = services?;
     if services.is_empty() {
-        println!("No services. Add one with `tunnel-server service add <name> --max-tunnels <n>`.");
+        println!("No services. Add one with `tunnel-server service add <name>`.");
         return Ok(());
     }
     println!("{:<24} {:<22} {:>7} {:>11}", "NAME", "LAST USED", "TUNNELS", "MAX TUNNELS");
     for s in services {
         let last = s.last_used_at.map(describe_ago).unwrap_or_else(|| "never".to_string());
-        println!("{:<24} {:<22} {:>7} {:>11}", s.name, last, s.tunnels, s.max_tunnels);
+        println!("{:<24} {:<22} {:>7} {:>11}", s.name, last, s.tunnels, service_quota_label(s.max_tunnels));
     }
     Ok(())
 }
 
 pub async fn service_delete(config_path: &Path, name: &str) -> anyhow::Result<()> {
     let (cfg, db) = open_for_write(config_path, "service delete")?;
-    let result = db.delete_service(name.to_string()).await;
+    let result = crate::services::delete_record(&db, crate::services::ServiceTarget::Name(name.into()), None).await;
     drop(db);
     restore_ownership(config_path, &cfg)?;
     let tunnels = result?.ok_or_else(|| anyhow::anyhow!("no service named {name}"))?;
@@ -1416,19 +1441,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn restore_accepts_version_two_without_changing_backup() {
+    #[test]
+    fn restore_accepts_version_two_without_changing_backup() {
         let dir = test_dir("restore-v2");
         let cfg = password_config(&dir);
-        let db = Db::open(&cfg.db_path()).unwrap();
-        db.call(|c| {
-            c.execute_batch("DROP TABLE user_settings; PRAGMA user_version = 2")?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let backup = dir.join("backup.db");
-        db.backup_to(backup.clone()).await.unwrap();
+        let db = rusqlite::Connection::open(&backup).unwrap();
+        db.execute_batch(crate::db::SCHEMAS[0]).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        drop(db);
         let before = std::fs::read(&backup).unwrap();
         check_backup(&backup).unwrap();
         check_password_backup(&cfg, Path::new("config.toml"), &backup).unwrap();
@@ -1440,7 +1462,6 @@ mod tests {
         drop(c);
         drop(Db::open(&restored).unwrap());
         assert_eq!(std::fs::read(&backup).unwrap(), before);
-        drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

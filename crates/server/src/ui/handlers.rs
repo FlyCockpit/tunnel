@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -13,8 +14,8 @@ use serde_json::{Value, json};
 use tunnel_protocol::CloseReason;
 
 use super::checks::{
-    INVITE_PREFIX, audit, bad_sign_in, busy, changed_meanwhile, check_password, check_second_factor, invalid_invite,
-    invite_token_hash, keys, require_fresh_auth, require_machine_auth, too_many, totp_aad,
+    CredentialKind, INVITE_PREFIX, audit, bad_sign_in, busy, changed_meanwhile, check_password, check_second_factor,
+    invalid_invite, invite_token_hash, keys, require_credential_auth, require_fresh_auth, too_many, totp_aad,
 };
 use super::email::{self, notify};
 use super::{AdminSigned, Ctx, REAUTH_S, Signed, clear_cookie, session_cookie, totp};
@@ -27,6 +28,7 @@ use crate::device_logins::DecideError;
 use crate::mail::Notice;
 use crate::password::{self, Verdict};
 use crate::role::Role;
+use crate::services::{self, ServiceActor, ServiceTarget};
 use crate::state::AppState;
 use crate::tokens::{self, now};
 
@@ -70,7 +72,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/api/users/{id}/reset", post(create_reset_link))
         .route("/ui/api/invites", get(list_invites).post(create_invite))
         .route("/ui/api/invites/{id}", delete(delete_invite))
-        .route("/ui/api/services", get(list_services))
+        .route("/ui/api/services", get(list_services).post(add_service))
+        .route("/ui/api/services/{id}/token", post(rotate_service))
+        .route("/ui/api/services/{id}", delete(delete_service))
         .route("/ui/api/audit", get(audit_log))
         .route("/ui/api/status", get(status))
         .route("/ui/api/password/forgot", post(email::forgot_password))
@@ -691,7 +695,7 @@ async fn add_machine(
     ApiJson(req): ApiJson<NewMachine>,
 ) -> ApiResult<Json<Value>> {
     let user_id = s.user().id.clone();
-    require_machine_auth(&state, &s, req.code.as_deref(), req.password.as_deref()).await?;
+    require_credential_auth(&state, &s, req.code.as_deref(), req.password.as_deref(), CredentialKind::Machine).await?;
     match clients::add(&state.db, &state.config, &req.name, &user_id, Some(s.session.id_hash.clone())).await {
         Ok(e) => {
             audit(&state, Some(&user_id), "machine_added", Some(e.name.clone()), &s.ctx).await;
@@ -1012,7 +1016,8 @@ async fn device_decide(
     let user_id = s.user().id.clone();
     let code = normalize_user_code(&req.user_code).ok_or_else(unknown_code)?;
     if req.approve {
-        require_machine_auth(&state, &s, req.code.as_deref(), req.password.as_deref()).await?;
+        require_credential_auth(&state, &s, req.code.as_deref(), req.password.as_deref(), CredentialKind::Machine)
+            .await?;
     }
     match state.db.decide_device(code, user_id.clone(), req.approve, s.session.id_hash.clone()).await? {
         Ok(name) => {
@@ -1426,17 +1431,66 @@ async fn delete_invite(
 }
 
 async fn list_services(State(state): State<Arc<AppState>>, _a: AdminSigned) -> ApiResult<Json<Value>> {
-    let services: Vec<Value> = state
-        .db
-        .list_services(None, None)
-        .await?
-        .into_iter()
-        .map(|s| {
-            json!({ "name": s.name, "max_tunnels": s.max_tunnels, "created_at": s.created_at,
-                    "last_used_at": s.last_used_at, "tunnels": s.tunnels })
-        })
-        .collect();
+    let services = services::list(&state.db, None, None).await?;
     Ok(Json(json!({ "services": services })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewService {
+    name: String,
+    max_tunnels: Option<u32>,
+    code: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ServiceAuth {
+    code: Option<String>,
+    password: Option<String>,
+}
+
+fn service_actor(s: &Signed) -> ServiceActor {
+    ServiceActor::new(s.user().id.clone(), s.session.id_hash.clone(), s.session.auth_epoch, s.ctx.ip_string())
+}
+
+async fn add_service(
+    State(state): State<Arc<AppState>>,
+    AdminSigned(s): AdminSigned,
+    ApiJson(req): ApiJson<NewService>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_credential_auth(&state, &s, req.code.as_deref(), req.password.as_deref(), CredentialKind::Service).await?;
+    let token = services::new_token();
+    services::add(&state.db, &req.name, req.max_tunnels, &token, Some(service_actor(&s))).await?;
+    let connection = services::connection_string(&token, &state.config.api_host);
+    Ok((StatusCode::CREATED, Json(json!({ "connection_string": connection }))))
+}
+
+async fn rotate_service(
+    State(state): State<Arc<AppState>>,
+    AdminSigned(s): AdminSigned,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let req: ServiceAuth = api::optional_json(&body)?;
+    require_credential_auth(&state, &s, req.code.as_deref(), req.password.as_deref(), CredentialKind::Service).await?;
+    let token = services::new_token();
+    services::rotate(&state.db, ServiceTarget::Id(id), &token, Some(service_actor(&s))).await?;
+    let connection = services::connection_string(&token, &state.config.api_host);
+    Ok(Json(json!({ "connection_string": connection })))
+}
+
+async fn delete_service(
+    State(state): State<Arc<AppState>>,
+    AdminSigned(s): AdminSigned,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    let req: ServiceAuth = api::optional_json(&body)?;
+    require_credential_auth(&state, &s, req.code.as_deref(), req.password.as_deref(), CredentialKind::Service).await?;
+    services::delete(&state, ServiceTarget::Id(id), Some(service_actor(&s))).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize, Default)]

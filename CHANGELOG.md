@@ -4,6 +4,24 @@ All notable changes to Tunnel are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Admins can create, rotate and delete service credentials in the web UI.
+  The UI and CLI display new service credentials as `tnsvc_…@<api-host>`.
+- Services can have unlimited live tunnels. New services default to unlimited,
+  and existing quotas are preserved during the database upgrade.
+
+### Changed
+
+- The web UI hides one-time credentials, links and recovery codes by default.
+  Copy uses the full value, and Show and Hide control its visibility.
+
+### Security
+
+- Update the mail dependency to lettre 0.11.26 for the latest RustSec fixes.
+
 ## 1.2.0 - 2026-12-06
 
 ### Security

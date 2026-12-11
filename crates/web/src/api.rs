@@ -131,7 +131,11 @@ pub async fn patch(path: &str, body: &Value) -> Result<Value, ApiError> {
 }
 
 pub async fn delete(path: &str) -> Result<(), ApiError> {
-    call("DELETE", path, None).await.map(|_| ())
+    delete_with(path, None).await
+}
+
+pub async fn delete_with(path: &str, body: Option<&Value>) -> Result<(), ApiError> {
+    call("DELETE", path, body).await.map(|_| ())
 }
 
 #[cfg(test)]

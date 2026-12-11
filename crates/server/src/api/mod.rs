@@ -27,7 +27,7 @@ use utoipa::{Modify, OpenApi, ToSchema};
 use crate::clients;
 use crate::db::{
     Access, AccessMode, ClientRow, DeleteOutcome, HostHeaderMode, NewAccessLink, NewTunnel, PasswordRequired,
-    PublicNotAllowed, ServiceRow, TtlTooLong, TunnelPatch, TunnelQuotaExceeded, TunnelRow,
+    PublicNotAllowed, TtlTooLong, TunnelPatch, TunnelQuotaExceeded, TunnelRow,
 };
 use crate::ice;
 use crate::password;
@@ -397,7 +397,7 @@ impl FromRequestParts<Arc<AppState>> for Caller {
         }
         if token.starts_with(SERVICE_TOKEN_PREFIX)
             && token.len() <= 256
-            && let Some((id, name)) = state.db.service_by_token_hash(tokens::hash_token(token)).await?
+            && let Some((id, name)) = services::by_token_hash(&state.db, tokens::hash_token(token)).await?
         {
             return Ok(Self::Service { id, name });
         }
@@ -445,7 +445,7 @@ fn json_rejection(rejection: JsonRejection) -> ApiError {
 }
 
 /// Parse an optional JSON body: empty means `T::default()`.
-fn optional_json<T: DeserializeOwned + Default>(body: &Bytes) -> ApiResult<T> {
+pub(crate) fn optional_json<T: DeserializeOwned + Default>(body: &Bytes) -> ApiResult<T> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(T::default());
     }

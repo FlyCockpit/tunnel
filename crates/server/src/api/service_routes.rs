@@ -1,14 +1,15 @@
 //! `/v1/services`: API-only callers with their own tokens and quotas.
 
 use super::*;
+use crate::services::{ServiceRow, ServiceTarget};
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateServiceRequest {
     /// 1..=64 characters: letters, digits, `.`, `_`, `-`.
     pub name: String,
-    /// Live tunnels this service may own at once (1..=10000).
-    pub max_tunnels: u32,
+    /// Live tunnels this service may own at once (1..=10000), or null for unlimited.
+    pub max_tunnels: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -26,7 +27,7 @@ pub struct ServiceTokenResponse {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ServiceView {
     pub name: String,
-    pub max_tunnels: u32,
+    pub max_tunnels: Option<u32>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     /// Unexpired tunnels this service owns.
@@ -44,9 +45,11 @@ pub struct ServiceList {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatchServiceRequest {
-    /// New live-tunnel quota (1..=10000). Tunnels above a lowered quota keep
-    /// running; new ones are refused until the count is below it.
-    pub max_tunnels: u32,
+    /// New live-tunnel quota (1..=10000), or null to clear it. Tunnels above
+    /// a lowered quota keep running until closed or expired.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    pub max_tunnels: Option<u32>,
 }
 
 impl From<ServiceRow> for ServiceView {
@@ -68,9 +71,12 @@ impl From<services::Error> for ApiError {
             services::Error::Taken => ApiError::new(
                 StatusCode::CONFLICT,
                 "service_exists",
-                "a service with this name exists; delete it or rotate its token",
+                "A service with this name exists; delete it or rotate its token",
             ),
             services::Error::NotFound => ApiError::not_found("service"),
+            services::Error::SignedOut => {
+                ApiError::new(StatusCode::UNAUTHORIZED, "signed_out", "Your sign-in changed meanwhile; sign in again")
+            }
             services::Error::Other(e) => ApiError::internal(e),
         }
     }
@@ -102,8 +108,8 @@ pub(super) async fn create_service(
     ApiJson(req): ApiJson<CreateServiceRequest>,
 ) -> ApiResult<(StatusCode, Json<ServiceTokenResponse>)> {
     let token = services::new_token();
-    let row = services::add(&state.db, &req.name, req.max_tunnels, &token).await?;
-    tracing::info!(service = %row.name, max_tunnels = row.max_tunnels, "service created");
+    let row = services::add(&state.db, &req.name, req.max_tunnels, &token, None).await?;
+    tracing::info!(service = %row.name, max_tunnels = ?row.max_tunnels, "service created");
     Ok((StatusCode::CREATED, Json(service_token_response(&state, row.name, token))))
 }
 
@@ -121,7 +127,7 @@ pub(super) async fn list_services(
     query: Result<Query<Pagination>, QueryRejection>,
 ) -> ApiResult<Json<ServiceList>> {
     let (limit, cursor) = pagination(query, true)?;
-    let mut rows = state.db.list_services(cursor, Some(limit)).await?;
+    let mut rows = services::list(&state.db, cursor, Some(limit)).await?;
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     let next_cursor = if has_more { rows.last().map(|row| row.name.clone()) } else { None };
@@ -147,10 +153,8 @@ pub(super) async fn patch_service(
     ApiJson(req): ApiJson<PatchServiceRequest>,
 ) -> ApiResult<Json<ServiceView>> {
     services::set_quota(&state.db, &name, req.max_tunnels).await?;
-    tracing::info!(service = %name, max_tunnels = req.max_tunnels, "service quota changed");
-    let row = state
-        .db
-        .list_services(None, None)
+    tracing::info!(service = %name, max_tunnels = ?req.max_tunnels, "service quota changed");
+    let row = services::list(&state.db, None, None)
         .await?
         .into_iter()
         .find(|s| s.name == name)
@@ -174,7 +178,7 @@ pub(super) async fn rotate_service_token(
     Path(name): Path<String>,
 ) -> ApiResult<Json<ServiceTokenResponse>> {
     let token = services::new_token();
-    services::rotate(&state.db, &name, &token).await?;
+    services::rotate(&state.db, ServiceTarget::Name(name.clone()), &token, None).await?;
     tracing::info!(service = %name, "service token rotated");
     Ok(Json(service_token_response(&state, name, token)))
 }
@@ -194,10 +198,7 @@ pub(super) async fn delete_service(
     _admin: Admin,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let tunnels = state.db.delete_service(name.clone()).await?.ok_or_else(|| ApiError::not_found("service"))?;
-    for id in &tunnels {
-        state.delete_tunnel(id, CloseReason::Deleted).await?;
-    }
-    tracing::info!(service = %name, tunnels = tunnels.len(), "service deleted");
+    services::delete(&state, ServiceTarget::Name(name.clone()), None).await?;
+    tracing::info!(service = %name, "service deleted");
     Ok(StatusCode::NO_CONTENT)
 }

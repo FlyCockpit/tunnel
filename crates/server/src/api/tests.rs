@@ -508,7 +508,6 @@ async fn service_admin_validation_and_token_rotation() {
         serde_json::json!({"name": "bad name", "max_tunnels": 5}),
         serde_json::json!({"name": "ok", "max_tunnels": 0}),
         serde_json::json!({"name": "ok", "max_tunnels": 10_001}),
-        serde_json::json!({"name": "ok"}),
     ] {
         let (status, _) = request(&state, "POST", "/v1/services", Some(ADMIN_CREDENTIAL), Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -542,6 +541,38 @@ async fn service_admin_validation_and_token_rotation() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn service_quota_can_be_set_and_cleared() {
+    let state = test_state(false, 1);
+    let admin = Some(ADMIN_CREDENTIAL);
+    let (status, body) =
+        request(&state, "POST", "/v1/services", admin, Some(serde_json::json!({"name": "platform"}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let service = body["token"].as_str().unwrap();
+    let uri = "/v1/services/platform";
+    let (_, list) = request(&state, "GET", "/v1/services", admin, None).await;
+    assert_eq!(list["services"][0].get("max_tunnels"), Some(&serde_json::Value::Null));
+    for _ in 0..3 {
+        assert_eq!(create(&state, service, serde_json::json!({"ttl_s": 600})).await.0, StatusCode::CREATED);
+    }
+
+    let (status, quota) = request(&state, "PATCH", uri, admin, Some(serde_json::json!({"max_tunnels": 1}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["max_tunnels"], 1);
+    assert_eq!(quota["tunnels"], 3);
+    let (status, over) = create(&state, service, serde_json::json!({"ttl_s": 600})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(over["error"]["code"], "tunnel_quota");
+    assert_eq!(
+        request(&state, "PATCH", uri, admin, Some(serde_json::json!({}))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, quota) = request(&state, "PATCH", uri, admin, Some(serde_json::json!({"max_tunnels": null}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota.get("max_tunnels"), Some(&serde_json::Value::Null));
+    assert_eq!(create(&state, service, serde_json::json!({"ttl_s": 600})).await.0, StatusCode::CREATED);
 }
 
 #[tokio::test]

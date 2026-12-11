@@ -779,24 +779,40 @@ valid: remove it under Machines in the web UI", including the UI URL when known.
 
 ### Service credentials
 
-A service (for example a sandbox platform that creates one tunnel per sandbox)
-gets an API-only `tnsvc_` token from the admin:
+Open **Users → Service credentials → Add service** in the web UI as an admin.
+Choose a tunnel limit or leave **Unlimited** checked. Copy and store the
+connection string when it appears. The same list lets you rotate the token or
+delete the service.
+
+The UI and CLI show a service credential once as
+`tnsvc_<opaque-token>@<api-host>`. Paste the whole string into platforms that
+accept a service connection string. When configuring the management API
+directly, use `https://<api-host>` and send the bare `tnsvc_` token as the bearer
+credential. The headless-machine `tnenr_` login code is a separate credential.
 
 ```sh
-tunnel-server service add wssp --max-tunnels 200 --token-file ./wssp.token  # or omit --token-file to print it once
+tunnel-server service add wssp                       # unlimited by default
+tunnel-server service add ci --max-tunnels 200         # set a finite quota
+tunnel-server service set ci --max-tunnels unlimited  # clear the quota
+tunnel-server service rotate wssp
 ```
 
-The admin API offers the same: `POST /v1/services {name, max_tunnels}` returns
-the token once; `GET /v1/services`, `PATCH /v1/services/{name} {max_tunnels}`,
-`POST /v1/services/{name}/token` (rotate) and `DELETE /v1/services/{name}`.
+Pass `--token-file ./wssp.token` to `service add` or `service rotate` to write
+the bare token to a new mode-0600 file instead of printing the connection string.
 
-A service token works like a client token on `/v1/tunnels` and
-`/v1/access-links`: it sees, changes and deletes only the tunnels it created and
-their links, and cannot manage clients or services. It may own at most its
-own `max_tunnels` live tunnels (HTTP 429 `tunnel_quota` beyond that); lowering
-the quota keeps existing tunnels. Hand each host only its tunnel's `tntun_` token,
-and rotate that token when the tunnel moves. Deleting a service revokes its token
-and stops its tunnels.
+The admin API offers `POST /v1/services` with `name` and optional
+`max_tunnels`, `GET /v1/services`, `PATCH /v1/services/{name}` with
+`max_tunnels`, `POST /v1/services/{name}/token` (rotate), and
+`DELETE /v1/services/{name}`. Create and rotate return the bare `token` once.
+Use `max_tunnels: null` for unlimited or a number from 1 to 10000 for a finite
+quota. Omission on create defaults to unlimited. On PATCH, send `null` to
+clear a quota.
+
+A service token can manage its own tunnels and their access links through
+`/v1/tunnels` and `/v1/access-links`. A finite quota returns HTTP 429
+`tunnel_quota` when reached. Lowering it keeps existing tunnels running.
+Hand each host only its tunnel's `tntun_` token, and rotate that token when the
+tunnel moves. Deleting the service revokes its token and stops its tunnels.
 
 ### Sandbox client
 

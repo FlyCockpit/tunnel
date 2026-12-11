@@ -222,10 +222,9 @@ label { display: block; font-size: 0.75rem; font-weight: 500; margin-bottom: 0.2
 
 /* Copy field / code snippet */
 .copy { display: flex; align-items: stretch; border: 1px solid var(--border); background: var(--muted); }
-.copy code { flex: 1; padding: 0.5rem 0.625rem; overflow-x: auto; white-space: nowrap; }
+.copy code { flex: 1; padding: 0.5rem 0.625rem; overflow-x: auto; white-space: pre; }
 .copy .btn { height: auto; border-left: 1px solid var(--border); }
 .secret { word-break: break-all; }
-.codes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.25rem 1rem; font-family: ui-monospace, monospace; }
 
 /* Dialog */
 dialog { border: 1px solid var(--border); background: var(--popover); color: var(--popover-foreground); padding: 1.25rem; max-width: 27.5rem; width: calc(100% - 2rem); }
