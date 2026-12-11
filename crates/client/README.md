@@ -368,6 +368,10 @@ tunnel --state-dir /run/user/1000/host/tunnels/sbx-1 status --json   # includes 
   treated as the IPv4 address.
 - On Linux the daemon marks itself non-dumpable, so other processes of the same
   user cannot read its memory or environment through `/proc` or ptrace.
+- A Linux supervisor can pass its own PID as `TUNNEL_PARENT_PID` when it starts
+  `tunnel daemon` directly or through a wrapper that execs the client in place.
+  The client arms `SIGKILL` on parent death and checks that the supervisor is
+  still its parent before loading credentials.
 - Suggested supervision: restart on failure, but not on exit 3 (and treat 4 as
   "another client holds the tunnel").
 

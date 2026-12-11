@@ -555,9 +555,9 @@ Health check: `GET https://<host>/healthz` returns JSON (`status`, `database`,
 `certificate_days_left`): 200 when healthy, 503 when the database does not answer
 or the certificate is missing or has fewer than 7 full days left. It is open by default
 and omits the version. `tunnel-server health-token set` restricts it to
-callers presenting the printed health token (`Authorization: Bearer …` or
-`?token=…`, for uptime monitors); these authenticated responses also include
-`version`. The admin token is not accepted. Other callers receive 404.
+callers presenting the printed health token in the `Authorization: Bearer …`
+header. These authenticated responses also include `version`.
+Other callers receive 404.
 `health-token clear` reopens it.
 
 Backups: `backup <path>` writes a consistent copy of the database (0600; it holds

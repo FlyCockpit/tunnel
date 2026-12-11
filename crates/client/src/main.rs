@@ -216,6 +216,12 @@ pub enum IceFormat {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = arm_parent_death_signal() {
+        eprintln!("tunnel: {e:#}");
+        std::process::exit(1);
+    }
+
     let cli = Cli::parse();
     let is_daemon = matches!(cli.cmd, Cmd::Daemon { .. } | Cmd::Service { command: service::Command::Run });
     init_tracing(is_daemon);
@@ -251,6 +257,25 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal() -> anyhow::Result<()> {
+    let Some(pid) = std::env::var_os(paths::ENV_PARENT_PID) else { return Ok(()) };
+    let expected = pid
+        .to_str()
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| anyhow::anyhow!("TUNNEL_PARENT_PID must be a positive process ID"))?;
+    let unused: libc::c_ulong = 0;
+    // SAFETY: PR_SET_PDEATHSIG takes a signal number and no pointer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, unused, unused, unused) } == -1 {
+        anyhow::bail!("arming parent-death signal: {}", std::io::Error::last_os_error());
+    }
+    // Check after arming so a parent exit before prctl is detected too.
+    // SAFETY: getppid takes no arguments and has no preconditions.
+    anyhow::ensure!(unsafe { libc::getppid() } == expected, "the parent that started this tunnel client is gone");
+    Ok(())
 }
 
 /// `tunnel share --help` notes on how visitors get in.
