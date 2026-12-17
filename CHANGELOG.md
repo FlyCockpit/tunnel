@@ -21,6 +21,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Security
 
 - Update the mail dependency to lettre 0.11.26 for the latest RustSec fixes.
+- Update rustls to 0.23.49. It includes a TLS 1.3 early-data fix. Servers now
+  choose X25519MLKEM768 whenever a client offers it, even if the client lists
+  a classical group first. P-384 is now the preferred classical group, ahead
+  of X25519 and P-256. Clients send a P-384 key share alongside the hybrid one.
+- Update rusqlite to 0.44 (bundled SQLite 3.55.0) and the remaining
+  dependencies to their latest compatible releases.
 
 ## 1.2.0 - 2026-12-06
 

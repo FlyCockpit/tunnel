@@ -22,16 +22,17 @@ fn transfer(from: &mut Connection, to: &mut Connection) {
 }
 
 fn negotiation_matrix(build: fn(Arc<tls::CertStore>) -> rustls::ServerConfig) {
-    use NamedGroup::{X25519, X25519MLKEM768, secp256r1};
+    use NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
     let cert = cert();
     for (groups, tls12, expected) in [
         (None, false, X25519MLKEM768),
         (Some(&[X25519][..]), false, X25519),
         (Some(&[secp256r1][..]), false, secp256r1),
-        (None, true, X25519),
-        // rustls follows the client's order: a hybrid-capable client that
-        // prefers X25519 gets it (documented on tls::turn_server_config).
-        (Some(&[X25519, X25519MLKEM768][..]), false, X25519),
+        (None, true, secp384r1),
+        // rustls picks the most secure group the client supports, not the
+        // client's first: a hybrid-capable client that prefers X25519 still
+        // gets X25519MLKEM768 (documented on tls::turn_server_config).
+        (Some(&[X25519, X25519MLKEM768][..]), false, X25519MLKEM768),
     ] {
         let provider = match groups {
             None => tunnel_protocol::tls::crypto_provider(),

@@ -9,6 +9,9 @@ targets = ["wasm32-unknown-unknown"]
 [advisories]
 version = 2
 yanked = "deny"
+# Flag unmaintained crates anywhere in the graph, not only direct
+# dependencies (cargo-deny 0.22 narrowed the default to `workspace`).
+unmaintained = "all"
 ignore = [
     # leptos 0.8 pulls paste in directly and through either_of, reactive_graph,
     # reactive_stores and tachys.

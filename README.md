@@ -18,7 +18,7 @@ A sandbox or development machine with no public IP and only outbound 443 runs `t
 ## Features
 
 - **One binary server.** `tunnel-server` terminates its own TLS and issues Let's Encrypt certificates over DNS-01 (Cloudflare, Hetzner, DigitalOcean, Route53).
-- **Post-quantum TLS.** The server, the client and every outbound connection use rustls with aws-lc-rs and prefer hybrid X25519MLKEM768 key exchange, with X25519, P-256 and P-384 for peers that lack it.
+- **Post-quantum TLS.** The server, the client and every outbound connection use rustls with aws-lc-rs and prefer hybrid X25519MLKEM768 key exchange, with P-384, X25519 and P-256 for peers that lack it.
 - **Access gate.** Each tunnel is link-only, password-protected or public, with a cookie gate on the zone host. Access links work in every mode.
 - **One outbound connection.** `tunnel` multiplexes every exposed port with Yamux over a single WSS connection.
 - **WebRTC.** A built-in STUN/TURN relay (no coturn), with ICE configuration injected into preview pages.

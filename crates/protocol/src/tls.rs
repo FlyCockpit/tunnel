@@ -1,7 +1,8 @@
 //! The one rustls crypto provider of every Tunnel binary: aws-lc-rs with
-//! hybrid post-quantum key exchange preferred (`prefer-post-quantum`), so
-//! TLS 1.3 offers and accepts X25519MLKEM768 first, then X25519, P-256 and
-//! P-384 for peers without it.
+//! hybrid post-quantum key exchange preferred, so TLS 1.3 offers and accepts
+//! X25519MLKEM768 first, then P-384, X25519 and P-256 for peers without it.
+//! A client sends key shares for X25519MLKEM768 and P-384, so a classical-only
+//! server needs no HelloRetryRequest.
 //!
 //! Each binary calls [`install_crypto_provider`] first thing in `main`, before
 //! anything opens a TLS connection. Code that builds a rustls config takes
@@ -42,7 +43,7 @@ fn check(provider: &CryptoProvider) -> Result<(), String> {
         Some(PREFERRED_GROUP) => Ok(()),
         first => Err(format!(
             "the installed rustls crypto provider prefers {first:?}, not {PREFERRED_GROUP:?}; \
-             Tunnel needs aws-lc-rs with the prefer-post-quantum feature"
+             Tunnel needs rustls's aws-lc-rs provider"
         )),
     }
 }
@@ -111,7 +112,8 @@ pub mod testing {
         assert_eq!(offer.supported_groups.first(), Some(&0x11ec), "{offer:?}");
         assert!(offer.supported_groups.contains(&0x001d), "{offer:?}");
         assert_eq!(offer.key_shares.first(), Some(&(0x11ec, 1216)), "{offer:?}");
-        assert!(offer.key_shares.contains(&(0x001d, 32)), "{offer:?}");
+        // The classical share for servers without ML-KEM: P-384, uncompressed.
+        assert!(offer.key_shares.contains(&(0x0018, 97)), "{offer:?}");
     }
 
     #[derive(Default)]
@@ -236,11 +238,11 @@ pub mod testing {
 
         fn hello() -> Vec<u8> {
             let mut extensions = vec![0, 10];
-            extensions.extend(vector(&vector(&[0x11, 0xec, 0, 0x1d])));
+            extensions.extend(vector(&vector(&[0x11, 0xec, 0, 0x18, 0, 0x1d])));
             let mut shares = vec![0x11, 0xec];
             shares.extend(vector(&[1; 1216]));
-            shares.extend([0, 0x1d]);
-            shares.extend(vector(&[2; 32]));
+            shares.extend([0, 0x18]);
+            shares.extend(vector(&[2; 97]));
             extensions.extend([0, 51]);
             extensions.extend(vector(&vector(&shares)));
             let mut body = vec![3, 3];
@@ -304,7 +306,7 @@ pub mod testing {
             let mut wire = Vec::new();
             client.write_tls(&mut wire).unwrap();
             let offer = parse_client_hello(&wire);
-            assert_eq!(offer.supported_groups, [0x11ec, 0x1d, 0x17, 0x18]);
+            assert_eq!(offer.supported_groups, [0x11ec, 0x18, 0x1d, 0x17]);
             assert_offers_hybrid_first(&offer);
         }
     }
@@ -319,7 +321,7 @@ mod tests {
         let names: Vec<NamedGroup> = crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(
             names,
-            [NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1]
+            [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1, NamedGroup::X25519, NamedGroup::secp256r1]
         );
         install_crypto_provider().expect("installing again is a no-op");
     }

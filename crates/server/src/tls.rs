@@ -92,10 +92,11 @@ pub fn server_config(store: Arc<CertStore>) -> rustls::ServerConfig {
 }
 
 /// For TURN over TLS: the same certificate, no ALPN. TLS 1.3 and 1.2 with
-/// the process provider's groups. rustls takes the first group in the
-/// client's order that it supports, so clients that list X25519MLKEM768
-/// first (current browsers, OpenSSL 3.5+, Go 1.24+, `tunnel`) get it; one
-/// that lists a classical group first gets that group without a retry.
+/// the process provider's groups. rustls picks the most secure group the
+/// client supports (post-quantum first, then P-384), so every client that
+/// offers X25519MLKEM768 gets it whatever its order (current browsers,
+/// OpenSSL 3.5+, Go 1.24+, `tunnel`). A classical-only client gets its
+/// group without a retry.
 pub fn turn_server_config(store: Arc<CertStore>) -> rustls::ServerConfig {
     rustls::ServerConfig::builder_with_provider(tunnel_protocol::tls::crypto_provider())
         .with_safe_default_protocol_versions()
