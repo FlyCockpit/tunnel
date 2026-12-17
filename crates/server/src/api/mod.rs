@@ -364,9 +364,8 @@ fn policy(limits: &crate::config::Limits) -> crate::db::Policy {
     }
 }
 
-fn bearer(parts: &Parts) -> Option<&str> {
-    parts
-        .headers
+fn bearer(headers: &http::HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
@@ -377,7 +376,7 @@ impl FromRequestParts<Arc<AppState>> for Caller {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
-        let token = bearer(parts).ok_or_else(ApiError::unauthorized)?;
+        let token = bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
         if token.starts_with(ADMIN_TOKEN_PREFIX) {
             return if tokens::hashes_equal(&tokens::hash_token(token), &state.config.admin_token_hash) {
                 Ok(Self::Admin)
@@ -413,7 +412,8 @@ impl FromRequestParts<Arc<AppState>> for Admin {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
-        let token = bearer(parts).filter(|t| t.starts_with(ADMIN_TOKEN_PREFIX)).ok_or_else(ApiError::unauthorized)?;
+        let token =
+            bearer(&parts.headers).filter(|t| t.starts_with(ADMIN_TOKEN_PREFIX)).ok_or_else(ApiError::unauthorized)?;
         if tokens::hashes_equal(&tokens::hash_token(token), &state.config.admin_token_hash) {
             Ok(Admin)
         } else {
@@ -760,10 +760,10 @@ pub struct Health {
     pub version: Option<String>,
 }
 
+/// Check server health. When protected, send the health token in the Authorization bearer header.
 #[utoipa::path(
     get,
     path = "/healthz",
-    params(("token" = Option<String>, Query, description = "Health token, for monitors that cannot send headers")),
     security(()),
     responses(
         (status = 200, body = Health, description = "Healthy; version is included only for a valid configured health token"),
@@ -774,21 +774,9 @@ pub struct Health {
 async fn healthz(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    uri: http::Uri,
 ) -> Result<(StatusCode, Json<Health>), ApiError> {
     if let Some(expected) = &state.config.health_token_hash {
-        let from_query = uri.query().and_then(|q| {
-            url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "token").map(|(_, v)| v.into_owned())
-        });
-        let from_header = headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|v| v.trim().to_string());
-        let ok = [from_query, from_header].into_iter().flatten().any(|t| {
-            let h = tokens::hash_token(&t);
-            tokens::hashes_equal(&h, expected)
-        });
+        let ok = bearer(&headers).is_some_and(|token| tokens::hashes_equal(&tokens::hash_token(token), expected));
         if !ok {
             // Indistinguishable from an unknown route.
             return Err(ApiError::not_found("route"));

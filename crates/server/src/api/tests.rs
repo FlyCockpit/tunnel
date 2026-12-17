@@ -159,21 +159,19 @@ async fn password_tunnel_creation_rotation_and_preservation_use_stored_seals() {
 }
 
 #[tokio::test]
-async fn protected_health_accepts_only_health_token_in_header_or_query() {
+async fn protected_health_accepts_only_health_token_in_bearer_header() {
     let state = test_state(true, 20);
-    for (uri, credential) in
-        [("/healthz".to_string(), Some(HEALTH_CREDENTIAL)), (format!("/healthz?token={HEALTH_CREDENTIAL}"), None)]
-    {
-        let (status, body) = request(&state, "GET", &uri, credential, None).await;
+    for uri in ["/healthz", "/healthz?token=wrong"] {
+        let (status, body) = request(&state, "GET", uri, Some(HEALTH_CREDENTIAL), None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     }
     for (uri, credential) in [
         ("/healthz".to_string(), None),
         ("/healthz".to_string(), Some(ADMIN_CREDENTIAL)),
-        (format!("/healthz?token={ADMIN_CREDENTIAL}"), None),
         ("/healthz".to_string(), Some("wrong")),
-        ("/healthz?token=wrong".to_string(), None),
+        (format!("/healthz?token={HEALTH_CREDENTIAL}"), None),
+        (format!("/healthz?token={HEALTH_CREDENTIAL}"), Some("wrong")),
     ] {
         let (status, body) = request(&state, "GET", &uri, credential, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -357,6 +355,7 @@ fn openapi_keeps_management_paths() {
         }
     }
     assert_eq!(doc["components"]["securitySchemes"]["admin"]["scheme"], "bearer");
+    assert!(doc["paths"]["/healthz"]["get"].get("parameters").is_none());
     assert!(doc["components"]["schemas"]["CreateTunnelRequest"].is_object());
     assert!(doc["components"]["schemas"]["AccessLinkResponse"]["properties"].get("url_path").is_none());
     assert!(doc["components"]["schemas"]["Health"]["required"].as_array().unwrap().iter().all(|v| v != "version"));

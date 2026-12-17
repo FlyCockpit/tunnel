@@ -12,6 +12,8 @@ use tunnel_protocol::TUNNEL_TOKEN_PREFIX;
 
 pub const ENV_TOKEN: &str = "TUNNEL_TOKEN";
 pub const ENV_SERVER: &str = "TUNNEL_SERVER";
+/// PID of the supervisor that launched this client.
+pub const ENV_PARENT_PID: &str = "TUNNEL_PARENT_PID";
 /// IP literal the daemon dials for exposed ports instead of loopback.
 pub const ENV_TARGET: &str = "TUNNEL_TARGET_HOST";
 /// The id a supervisor gives a daemon it starts (see `daemon::run`).

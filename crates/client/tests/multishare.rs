@@ -11,6 +11,58 @@ use machine::{Machine, daemon_lock, id, ipc};
 use serde_json::Value;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn supervised_client_checks_parent_pid_and_dies_with_it() {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    let server = server::Server::start().await;
+    let machine = Machine::new(&server.api, &server.ws);
+    assert!(machine.run(&["--version"]).await.status.success());
+    for (pid, error) in [("0", "positive process ID"), ("2147483647", "parent that started this tunnel client is gone")]
+    {
+        let output = machine.command(&["--version"]).env("TUNNEL_PARENT_PID", pid).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+    }
+
+    // Let sh stay as the parent while the freshly exec'd client starts listening.
+    let mut supervisor = machine::Process::new(
+        Command::new("/bin/sh")
+            .args(["-c", "TUNNEL_PARENT_PID=$$ \"$@\" & read -r line", "sh", env!("CARGO_BIN_EXE_tunnel")])
+            .arg("--state-dir")
+            .arg(machine.state_root())
+            .arg("daemon")
+            .env("TUNNEL_TOKEN", "tntun_test")
+            .env("TUNNEL_SERVER", &server.ws)
+            .env("TUNNEL_ICE_PORT", "0")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        true,
+    );
+    let socket = machine.state_root().join("daemon.sock");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("supervised client did not start");
+
+    supervisor.start_kill().unwrap(); // Signal only the shell, leaving the kernel to kill the client.
+    let mut stdout = supervisor.stdout.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_to_end(&mut Vec::new()))
+        .await
+        .expect("client kept stdout open after its parent died")
+        .unwrap();
+    supervisor.wait().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_shares_links_targets_and_signal_cleanup() {
     let server = server::Server::start().await;
@@ -473,13 +525,29 @@ async fn ice_share_targets_named_share_even_while_root_expose_daemon_runs() {
     let server = server::Server::start().await;
     let machine = Machine::new(&server.api, &server.ws);
     let exposed = create_remote(&server, "root-expose").await;
+    // A parent's PID handoff to each CLI must stay out of the detached daemons.
+    let parent = std::process::id().to_string();
     let mut expose = machine.command(&["expose", "3000"]);
-    expose.env("TUNNEL_TOKEN", exposed["tunnel_token"].as_str().unwrap()).env("TUNNEL_SERVER", &server.ws);
+    expose
+        .env("TUNNEL_TOKEN", exposed["tunnel_token"].as_str().unwrap())
+        .env("TUNNEL_SERVER", &server.ws)
+        .env("TUNNEL_PARENT_PID", &parent);
     let expose_out = expose.output().await.unwrap();
     assert!(expose_out.status.success(), "{}", String::from_utf8_lossy(&expose_out.stderr));
+    let status = serde_json::json!({"type":"status"});
+    tokio::time::timeout(Duration::from_secs(10), ipc(&machine.state_root(), status.clone())).await.unwrap();
 
-    let share = machine.json(&["share", "5173", "--name", "target-ice", "--json"]).await;
-    let share_ice = machine.share_dir(id(&share)).join("ice.json");
+    let share_out = machine
+        .command(&["share", "5173", "--name", "target-ice", "--json"])
+        .env("TUNNEL_PARENT_PID", &parent)
+        .output()
+        .await
+        .unwrap();
+    assert!(share_out.status.success(), "{}", String::from_utf8_lossy(&share_out.stderr));
+    let share: Value = serde_json::from_slice(&share_out.stdout).unwrap();
+    let share_dir = machine.share_dir(id(&share));
+    tokio::time::timeout(Duration::from_secs(10), ipc(&share_dir, status)).await.unwrap();
+    let share_ice = share_dir.join("ice.json");
 
     // Explicit --share by id and by name both target the share, not the root expose daemon.
     for selector in [id(&share), "target-ice"] {

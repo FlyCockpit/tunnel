@@ -314,10 +314,14 @@ pub async fn health_token(config_path: &Path, set: bool) -> anyhow::Result<()> {
     }
     match token {
         Some(token) => {
-            println!("New health token (shown once). /healthz now answers only with it:");
+            println!("New health token (shown once):");
+            println!("  {token}");
             println!();
-            println!("  curl -H 'Authorization: Bearer {token}' https://{}/healthz", cfg.api_host);
-            println!("  https://{}/healthz?token={token}   (for monitors that cannot send headers)", cfg.api_host);
+            println!("Load the token into TUNNEL_HEALTH_TOKEN to check /healthz:");
+            println!(
+                "  printf 'Authorization: Bearer %s\\n' \"$TUNNEL_HEALTH_TOKEN\" | curl --header @- 'https://{}/healthz'",
+                cfg.api_host
+            );
             println!();
             println!("It returns 200 when healthy, 503 when the database does not answer or the");
             println!("certificate is missing or expires within 7 days.");

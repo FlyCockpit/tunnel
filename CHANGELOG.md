@@ -15,6 +15,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- Protected `/healthz` checks now require the health token in the Authorization bearer header. Update monitors that send `?token=`.
 - The web UI hides one-time credentials, links and recovery codes by default.
   Copy uses the full value, and Show and Hide control its visibility.
 

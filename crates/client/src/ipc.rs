@@ -16,8 +16,8 @@ use tunnel_protocol::{EXIT_REPLACED, EXIT_REVOKED, IceConfig, read_json_line, wr
 
 use crate::login::AccessInfo;
 use crate::paths::{
-    ENV_ICE_FILE, ENV_SERVER, ENV_SHARE_RECORD, ENV_START_ID, ENV_STATE_DIR, ENV_TARGET, ENV_TOKEN, Paths,
-    env_nonempty, env_token, validate_tunnel_token,
+    ENV_ICE_FILE, ENV_PARENT_PID, ENV_SERVER, ENV_SHARE_RECORD, ENV_START_ID, ENV_STATE_DIR, ENV_TARGET, ENV_TOKEN,
+    Paths, env_nonempty, env_token, validate_tunnel_token,
 };
 use crate::state::{Persisted, resolve_server};
 
@@ -434,7 +434,8 @@ fn spawn_daemon(
     let exe = std::env::current_exe().context("locating the tunnel executable")?;
     let log = open_log(paths)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon").arg("--state-dir").arg(&paths.dir);
+    // The supervisor's PID applies to the calling process. This daemon is detached.
+    cmd.arg("daemon").arg("--state-dir").arg(&paths.dir).env_remove(ENV_PARENT_PID);
     if paths.is_share() {
         cmd.arg("--share-daemon");
         for name in [ENV_TOKEN, ENV_TARGET, ENV_STATE_DIR, ENV_SERVER, ENV_ICE_FILE, ENV_START_ID, ENV_SHARE_RECORD] {
