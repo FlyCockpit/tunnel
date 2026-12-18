@@ -103,6 +103,106 @@ fn human_durations() {
     assert_eq!(human_duration(2 * 86_400 + 60), "2d1m");
 }
 
+/// A link-mode share of a tunnel that lives until `expires_at`, with one
+/// access link that works for `link_s`.
+fn link_share(expires_at: i64, link_s: u64, now: u64) -> ShareOutput {
+    ShareOutput {
+        tunnel: "ab12cd3efg".into(),
+        name: None,
+        mode: "link".into(),
+        expires_at,
+        never_expires: expires_at == NEVER_EXPIRES,
+        username: None,
+        traffic_limited: false,
+        links: vec![LinkOutput {
+            port: 3000,
+            url: "https://3000-ab12cd3efg.example/".into(),
+            connected: true,
+            id: Some("lk1".into()),
+            expires_at: Some(now as i64 + link_s as i64),
+            single_use: Some(true),
+            login_url: None,
+        }],
+        open_url: None,
+    }
+}
+
+#[test]
+fn plain_text_states_the_tunnel_lifetime_and_the_link_lifetime_separately() {
+    let now = 1_000_000u64;
+    let eight_hours = now as i64 + 8 * 3600;
+    // A default background share: the tunnel lives 8h, the one-time link 1h.
+    let lines = share_lines(&link_share(eight_hours, LINK_TTL_S, now), None, now);
+    assert!(lines.iter().any(|l| l == "Tunnel expires in 8h."), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("(works once, within 60 min)")), "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("Tunnel expires")).count(), 1, "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("Share: ab12cd3efg")), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), "Stop sharing: tunnel unshare ab12cd3efg");
+    // --link-ttl changes only the link's lifetime, never the tunnel's.
+    let lines = share_lines(&link_share(eight_hours, 30 * 60, now), None, now);
+    assert!(lines.iter().any(|l| l == "Tunnel expires in 8h."), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("(works once, within 30 min)")), "{lines:?}");
+    // A link capped to the tunnel's remaining life is stated in minutes too.
+    let lines = share_lines(&link_share(now as i64 + 900, 895, now), None, now);
+    assert!(lines.iter().any(|l| l == "Tunnel expires in 15m."), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("(works once, within 14.9 min)")), "{lines:?}");
+    // --ttl never: the tunnel's own line replaces the expiry.
+    let lines = share_lines(&link_share(NEVER_EXPIRES, LINK_TTL_S, now), None, now);
+    assert!(lines.iter().any(|l| l == "This tunnel never expires."), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("Tunnel expires")), "{lines:?}");
+}
+
+#[test]
+fn the_tunnel_lifetime_line_rounds_to_the_nearest_minute_but_keeps_seconds() {
+    let now = 1_000_000u64;
+    let expires_in = |s: u64| share_lines(&link_share(now as i64 + s as i64, 895, now), None, now);
+    // A tunnel just created with `--ttl 8h` still reads 8h a few seconds later.
+    for s in [8 * 3600, 8 * 3600 - 2, 8 * 3600 - 29] {
+        let lines = expires_in(s);
+        assert!(lines.iter().any(|l| l == "Tunnel expires in 8h."), "{s}: {lines:?}");
+    }
+    // Past half a minute it reads the neighbouring minute instead of `7h59m58s`.
+    assert!(expires_in(8 * 3600 - 90).iter().any(|l| l == "Tunnel expires in 7h59m."));
+    // Seconds under a minute are kept; longer lifetimes round to the nearest minute.
+    assert!(expires_in(45).iter().any(|l| l == "Tunnel expires in 45s."));
+    assert!(expires_in(15 * 60 + 20).iter().any(|l| l == "Tunnel expires in 15m."));
+    assert!(expires_in(15 * 60 + 40).iter().any(|l| l == "Tunnel expires in 16m."));
+}
+
+#[test]
+fn foreground_modes_state_their_own_lifetime_once() {
+    let now = 1_000_000u64;
+    let eight_hours = now as i64 + 8 * 3600;
+    let lines = share_lines(&link_share(eight_hours, 895, now), Some(&Foreground { duration_s: Some(1800) }), now);
+    assert!(lines.iter().any(|l| l == "Sharing for 30m; Ctrl-C stops sharing sooner."), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("Tunnel expires")), "{lines:?}");
+    // A never-expiring tunnel stays silent about expiry under --for too.
+    let lines =
+        share_lines(&link_share(NEVER_EXPIRES, LINK_TTL_S, now), Some(&Foreground { duration_s: Some(1800) }), now);
+    assert!(lines.iter().any(|l| l == "Sharing for 30m; Ctrl-C stops sharing sooner."), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("expires")), "{lines:?}");
+    // --until-exit takes its lifetime from --ttl, so that expiry is named too.
+    let until_exit = Foreground { duration_s: None };
+    let lines = share_lines(&link_share(eight_hours, 895, now), Some(&until_exit), now);
+    assert!(
+        lines.iter().any(|l| l == "Sharing until this command exits (tunnel expires in 8h); Ctrl-C stops sharing."),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("Tunnel expires")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("(works once, within 14.9 min)")), "{lines:?}");
+    // The expiry keeps the same rounding as the background line.
+    let lines = share_lines(&link_share(now as i64 + 8 * 3600 - 29, 895, now), Some(&until_exit), now);
+    assert!(
+        lines.iter().any(|l| l == "Sharing until this command exits (tunnel expires in 8h); Ctrl-C stops sharing."),
+        "{lines:?}"
+    );
+    // --until-exit --ttl never: only the foreground condition remains.
+    let lines = share_lines(&link_share(NEVER_EXPIRES, LINK_TTL_S, now), Some(&until_exit), now);
+    assert!(lines.iter().any(|l| l == "Sharing until this command exits; Ctrl-C stops sharing."), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("tunnel expires")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == "This tunnel never expires."), "{lines:?}");
+}
+
 /// A daemon serving `tunnel_id` (feature `expect` if `expect`) that
 /// answers like the real one and counts the Stops it accepts.
 async fn status_daemon(paths: &Paths, tunnel_id: &str, expect: bool) -> Arc<AtomicUsize> {
@@ -430,6 +530,13 @@ fn link_ttl_clamps_new_and_reused_shares_and_explicit_links() {
     assert!(link_ttl(LINK_TTL_S, 134, 100).is_err());
     assert!(link_ttl(LINK_TTL_S, 99, 100).is_err());
     assert!(link_ttl(LINK_TTL_S, -1, 100).is_err());
+    // --link-ttl uses the same clamp: longer than the tunnel is capped, shorter is kept.
+    assert_eq!(link_ttl(2 * 3600, 1000, 100).unwrap(), 895);
+    assert_eq!(link_ttl(600, 1000, 100).unwrap(), 600);
+    assert_eq!(link_ttl(30, 1000, 100).unwrap(), 30);
+    // The server's 30 second minimum (and the 5 second margin) is enforced here.
+    assert!(link_ttl(20, 1000, 100).is_err());
+    assert!(link_ttl(600, 134, 100).is_err());
     assert_eq!(link_minutes(600), "10");
     assert_eq!(link_minutes(115), "1.9");
     assert_eq!(link_minutes(30), "0.5");

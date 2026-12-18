@@ -26,7 +26,7 @@ use registry::{Kind, Shared};
 pub(crate) use status::status;
 use std::time::{Duration, Instant};
 
-pub use output::{Foreground, Output};
+pub use output::{Foreground, Output, parse_link_ttl};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn share(
@@ -39,7 +39,10 @@ pub async fn share(
     out: Output,
     foreground: Option<Foreground>,
     to: Option<String>,
+    link_ttl_s: Option<u64>,
 ) -> anyhow::Result<i32> {
+    // Each access link works for an hour unless --link-ttl says otherwise.
+    let link_ttl_s = link_ttl_s.unwrap_or(output::LINK_TTL_S);
     if foreground.as_ref().and_then(|f| f.duration_s).is_some_and(|s| s < 60) {
         bail!("--for must be at least 1m (the server's shortest tunnel lifetime)");
     }
@@ -109,6 +112,7 @@ pub async fn share(
             tunnel_id: shared.tunnel_id.clone(),
             mode,
             expires_at: info.expires_at,
+            link_ttl_s,
             limited: info.traffic_limited,
             name: shared.name.clone(),
         };
@@ -189,6 +193,7 @@ pub async fn share(
         tunnel_id: id.clone(),
         mode: wanted["mode"].as_str().unwrap_or("link").to_string(),
         expires_at: created.expires_at,
+        link_ttl_s,
         limited: created.traffic_limited,
         name,
     };

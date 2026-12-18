@@ -12,8 +12,11 @@ pub struct Output {
 pub struct Foreground {
     pub duration_s: Option<u64>,
 }
-/// Access links last one hour unless limited by the tunnel's remaining life.
+/// Access links last one hour unless `--link-ttl` says otherwise, capped by
+/// the tunnel's remaining life.
 pub const LINK_TTL_S: u64 = 3600;
+/// The server's shortest access-link lifetime.
+pub const MIN_LINK_TTL_S: u64 = 30;
 pub const NEVER_EXPIRES: i64 = 253_402_300_799;
 
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
@@ -68,6 +71,8 @@ pub(super) struct Plan {
     pub(super) tunnel_id: String,
     pub(super) mode: String,
     pub(super) expires_at: i64,
+    /// How long each minted access link should work (`--link-ttl`).
+    pub(super) link_ttl_s: u64,
     /// The account reached its monthly traffic cap.
     pub(super) limited: bool,
     /// Display name, if any.
@@ -85,7 +90,7 @@ pub(super) async fn expose_and_show(
     report: Report,
     reservation: Option<&crate::registry::Reservation>,
 ) -> anyhow::Result<Result<ShareOutput, i32>> {
-    let Plan { ports, token, server, target, tunnel_id, mode, expires_at, limited, name } = plan;
+    let Plan { ports, token, server, target, tunnel_id, mode, expires_at, link_ttl_s, limited, name } = plan;
     if limited {
         eprintln!(
             "tunnel: warning: this account reached its monthly traffic limit; visitors see \"Traffic limit reached\" \
@@ -120,7 +125,7 @@ pub(super) async fn expose_and_show(
     for &port in &ports {
         let connected = status.ports.iter().any(|p| p.port == port && p.connected);
         links.push(if mode == "link" {
-            let ttl_s = link_ttl(LINK_TTL_S, expires_at, crate::ice::unix_now())?;
+            let ttl_s = link_ttl(link_ttl_s, expires_at, crate::ice::unix_now())?;
             let link = api.access_link(&tunnel_id, port, ttl_s, true, None).await?;
             LinkOutput {
                 port,
@@ -167,49 +172,94 @@ pub(super) fn print_share(shared: &ShareOutput, out: &Output, foreground: Option
         std::io::stdout().flush()?;
         return Ok(());
     }
-    const PENDING: &str = "  (not connected yet; check `tunnel status`)";
-    if let Some(name) = &shared.name {
-        println!("{}", terminal_text(name));
+    for line in share_lines(shared, foreground, crate::ice::unix_now()) {
+        println!("{line}");
     }
-    println!("Share: {}", terminal_text(&shared.tunnel));
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+/// The plain-text lines of a share. The tunnel's own lifetime and each link's
+/// lifetime are stated separately, so `--ttl 8h` is never mistaken for the
+/// hour a single-use link works.
+pub(super) fn share_lines(shared: &ShareOutput, foreground: Option<&Foreground>, now: u64) -> Vec<String> {
+    const PENDING: &str = "  (not connected yet; check `tunnel status`)";
+    let mut lines = Vec::new();
+    if let Some(name) = &shared.name {
+        lines.push(terminal_text(name));
+    }
+    lines.push(format!("Share: {}", terminal_text(&shared.tunnel)));
     if let Some(url) = &shared.open_url {
-        println!("Open it signed in: {}", terminal_text(url));
+        lines.push(format!("Open it signed in: {}", terminal_text(url)));
     }
     for l in &shared.links {
         let note = if l.connected { "" } else { PENDING };
         let url = terminal_text(&l.url);
         match shared.mode.as_str() {
-            "public" => println!("{}  {url}  (public){note}", l.port),
+            "public" => lines.push(format!("{}  {url}  (public){note}", l.port)),
             "password" => {
-                println!(
+                lines.push(format!(
                     "{}  {url}  (username {}, password as set){note}",
                     l.port,
                     terminal_text(shared.username.as_deref().unwrap_or("?"))
-                );
+                ));
                 if let Some(login) = &l.login_url {
-                    println!("      sign in: {}", terminal_text(login));
+                    lines.push(format!("      sign in: {}", terminal_text(login)));
                 }
             }
             _ => {
-                let ttl_s = l.expires_at.map_or(0, |e| (e - crate::ice::unix_now() as i64).max(0) as u64);
-                println!("{}  {url}  (works once, within {} min){note}", l.port, link_minutes(ttl_s));
+                let ttl_s = l.expires_at.map_or(0, |e| (e - now as i64).max(0) as u64);
+                lines.push(format!("{}  {url}  (works once, within {} min){note}", l.port, link_minutes(ttl_s)));
             }
         }
     }
     if shared.mode == "link" {
-        println!("More links: tunnel link {}", terminal_text(&shared.tunnel));
+        lines.push(format!("More links: tunnel link {}", terminal_text(&shared.tunnel)));
     }
+    lines.push(tunnel_lifetime_line(shared, foreground, now));
+    lines.push(format!("Stop sharing: tunnel unshare {}", terminal_text(&shared.tunnel)));
+    lines
+}
+
+/// How long the tunnel itself lives. `--for` and `--until-exit` already said it,
+/// but `--until-exit` still ends when `--ttl` runs out, so that expiry is named.
+fn tunnel_lifetime_line(shared: &ShareOutput, foreground: Option<&Foreground>, now: u64) -> String {
     match foreground {
         Some(Foreground { duration_s: Some(s) }) => {
-            println!("Sharing for {}; Ctrl-C stops sharing sooner.", human_duration(*s))
+            format!("Sharing for {}; Ctrl-C stops sharing sooner.", human_duration(*s))
         }
-        Some(_) => println!("Sharing until this command exits; Ctrl-C stops sharing."),
-        None if shared.never_expires => println!("This tunnel never expires."),
-        None => {}
+        Some(_) if shared.never_expires => "Sharing until this command exits; Ctrl-C stops sharing.".to_string(),
+        Some(_) => format!(
+            "Sharing until this command exits (tunnel expires in {}); Ctrl-C stops sharing.",
+            human_duration(round_duration(remaining_lifetime(shared, now)))
+        ),
+        None if shared.never_expires => "This tunnel never expires.".to_string(),
+        None => {
+            format!("Tunnel expires in {}.", human_duration(round_duration(remaining_lifetime(shared, now))))
+        }
     }
-    println!("Stop sharing: tunnel unshare {}", terminal_text(&shared.tunnel));
-    std::io::stdout().flush()?;
-    Ok(())
+}
+
+/// How long the tunnel has left at `now`.
+fn remaining_lifetime(shared: &ShareOutput, now: u64) -> u64 {
+    (shared.expires_at - now as i64).max(0) as u64
+}
+
+/// Round to the nearest minute (keeping seconds under a minute), so a tunnel
+/// created with `--ttl 8h` still reads `8h` a few seconds later instead of
+/// `7h59m58s`.
+fn round_duration(s: u64) -> u64 {
+    if s < 60 { s } else { (s + 30) / 60 * 60 }
+}
+
+/// `--link-ttl`: a duration like `tunnel link --ttl` takes, at least the
+/// server's minimum.
+pub fn parse_link_ttl(s: &str) -> Result<u64, String> {
+    let ttl = crate::login::parse_duration(s)?;
+    if ttl < MIN_LINK_TTL_S {
+        return Err(format!("access links need at least {MIN_LINK_TTL_S} seconds"));
+    }
+    Ok(ttl)
 }
 
 /// `30m`, `1h`, `1h30m`, `2d`.
@@ -236,8 +286,8 @@ pub(super) fn require_shared_tunnel(status: &Status, tunnel_id: &str) -> anyhow:
 pub(super) fn link_ttl(requested: u64, expires_at: i64, now: u64) -> anyhow::Result<u64> {
     let remaining = (expires_at.max(0) as u64).saturating_sub(now).saturating_sub(5);
     let ttl = requested.min(remaining);
-    if ttl < 30 {
-        bail!("access links need at least 30 seconds before the tunnel expires (plus a 5 second margin)");
+    if ttl < MIN_LINK_TTL_S {
+        bail!("access links need at least {MIN_LINK_TTL_S} seconds before the tunnel expires (plus a 5 second margin)");
     }
     Ok(ttl)
 }
