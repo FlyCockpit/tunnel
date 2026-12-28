@@ -4,6 +4,12 @@ All notable changes to Tunnel are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- Building from source needs Rust 1.95 or later (was 1.89).
+
 ## 1.3.0 - 2026-12-17
 
 ### Added

@@ -9,7 +9,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://shieldcn.dev/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/FlyCockpit/tunnel/releases"><img src="https://shieldcn.dev/github/FlyCockpit/tunnel/release.svg" alt="GitHub release"></a>
-  <a href="https://www.rust-lang.org/tools/install"><img src="https://shieldcn.dev/badge/Rust-1.89%2B-orange.svg?logo=rust" alt="Rust 1.89+"></a>
+  <a href="https://www.rust-lang.org/tools/install"><img src="https://shieldcn.dev/badge/Rust-1.95%2B-orange.svg?logo=rust" alt="Rust 1.95+"></a>
   <a href="https://github.com/FlyCockpit"><img src="https://shieldcn.dev/badge/part%20of-FlyCockpit-0ea5e9.svg" alt="Part of FlyCockpit"></a>
 </p>
 
@@ -56,7 +56,7 @@ Running server setup without `sudo` selects rootless mode; use `sudo` for a syst
 
 ### Build from source
 
-Requires Rust 1.89+ and a C compiler: aws-lc-rs (TLS and the crypto for
+Requires Rust 1.95+ and a C compiler: aws-lc-rs (TLS and the crypto for
 secrets at rest) and the bundled SQLite compile C code. CMake, NASM and clang
 are not needed on x86_64 and aarch64 Linux (glibc or musl) or macOS. Static musl builds need
 `musl-gcc` (`musl-tools` on Debian and Ubuntu), as the release workflow uses.

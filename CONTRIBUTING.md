@@ -62,7 +62,7 @@ By making a contribution to this project, I certify that:
 
 ## Development setup
 
-Install Rust 1.89 or later (edition 2024), a C compiler for aws-lc-rs and
+Install Rust 1.95 or later (edition 2024), a C compiler for aws-lc-rs and
 bundled SQLite, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
 The [README](README.md#installation) covers building and server setup.
 
@@ -90,7 +90,7 @@ Before opening a pull request, run:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo +1.89 check --workspace --all-targets --locked
+cargo +1.95 check --workspace --all-targets --locked
 cargo deny check
 (cd crates/web && cargo deny check)
 ```
