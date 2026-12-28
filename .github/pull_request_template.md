@@ -7,7 +7,7 @@
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - [ ] `cargo test --workspace --locked`
-- [ ] `cargo +1.89 check --workspace --all-targets --locked`
+- [ ] `cargo +1.95 check --workspace --all-targets --locked`
 - [ ] `cargo deny check`
 - [ ] Other (describe):
 
