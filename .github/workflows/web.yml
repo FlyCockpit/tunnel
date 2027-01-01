@@ -12,9 +12,7 @@ permissions:
 env:
   CARGO_BUILD_JOBS: '3'
   CARGO_TERM_COLOR: always
-  # Pinned tools: versions and SHA-256 of the upstream release archives.
-  WASM_BINDGEN_VERSION: '0.2.130'
-  WASM_BINDGEN_SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+  # Pinned tool: version and SHA-256 of the upstream release archive.
   BINARYEN_VERSION: '133'
   BINARYEN_SHA256: 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
 
@@ -33,22 +31,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/web
-      - name: Install wasm-bindgen and wasm-opt (checksummed)
+      # The tool must have exactly the library's version, so Cargo.lock names it: a dependency
+      # update changes both. Cargo checks the download like any other crate's.
+      - name: Install wasm-bindgen
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' crates/web/Cargo.lock)
+          nice -n 10 cargo install wasm-bindgen-cli --version "=$version" --locked --bin wasm-bindgen --root "$RUNNER_TEMP/wasm-bindgen"
+          echo "WASM_BINDGEN=$RUNNER_TEMP/wasm-bindgen/bin/wasm-bindgen" >> "$GITHUB_ENV"
+      - name: Install wasm-opt (checksummed)
         shell: bash
         run: |
           set -euo pipefail
           tools="$RUNNER_TEMP/tools"
           mkdir -p "$tools"
           cd "$tools"
-          wb="wasm-bindgen-$WASM_BINDGEN_VERSION-x86_64-unknown-linux-musl"
-          curl --proto '=https' --tlsv1.2 -fsSL -o wb.tar.gz "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/$wb.tar.gz"
-          echo "$WASM_BINDGEN_SHA256  wb.tar.gz" | sha256sum --check --strict
-          tar -xzf wb.tar.gz
           bn="binaryen-version_$BINARYEN_VERSION"
           curl --proto '=https' --tlsv1.2 -fsSL -o bn.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/$bn-x86_64-linux.tar.gz"
           echo "$BINARYEN_SHA256  bn.tar.gz" | sha256sum --check --strict
           tar -xzf bn.tar.gz
-          echo "WASM_BINDGEN=$tools/$wb/wasm-bindgen" >> "$GITHUB_ENV"
           echo "WASM_OPT=$tools/$bn/bin/wasm-opt" >> "$GITHUB_ENV"
       - name: Format and lint (wasm32)
         working-directory: crates/web
