@@ -3,7 +3,7 @@
 # --features ui` embeds. Needs the wasm32-unknown-unknown target, wasm-bindgen
 # (exactly the version in Cargo.lock) and, optionally, binaryen's wasm-opt:
 #   WASM_BINDGEN=/path/to/wasm-bindgen WASM_OPT=/path/to/wasm-opt crates/web/build.sh
-# The CI `web` job pins and checksums both tools. Output file names carry a
+# The CI `web` job installs both tools. Output file names carry a
 # content hash, so the server can cache them as immutable.
 set -eu
 

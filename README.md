@@ -839,9 +839,10 @@ WASM_BINDGEN=/path/to/wasm-bindgen WASM_OPT=/path/to/wasm-opt crates/web/build.s
 cargo build --release -p tunnel-server --features ui
 ```
 
-CI pins and checksums both tools (`.github/workflows/web.yml`) and fails a
-build whose first load exceeds 600 kB gzip. The UI's design tokens are copied
-from the FlyCockpit template (`crates/web/UPSTREAM` records the commit); its
+CI (`.github/workflows/web.yml`) installs the wasm-bindgen version from
+`Cargo.lock` and a pinned, checksummed wasm-opt, and fails a build whose first
+load exceeds 600 kB gzip. The UI's design tokens are copied from
+the FlyCockpit template (`crates/web/UPSTREAM` records the commit); its
 edge lines (the paddings every container shares) are in
 [crates/web/README.md](crates/web/README.md#edge-lines).
 
