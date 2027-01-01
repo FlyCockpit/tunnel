@@ -13,10 +13,10 @@ description = "Tunnel's web UI: a Leptos (client-side rendered) app embedded in 
 
 [dependencies]
 leptos = { version = "=0.8.23", features = ["csr"] }
-wasm-bindgen = "=0.2.130"
-wasm-bindgen-futures = "0.4"
+wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "0.4.81"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = [
+web-sys = { version = "0.3.108", features = [
   "Window", "Document", "Location", "History", "Headers", "Request", "RequestInit", "RequestCredentials",
   "Response", "HtmlElement", "Element", "Navigator", "Clipboard",
   "PopStateEvent", "Event", "HtmlCollection", "DomRect",
