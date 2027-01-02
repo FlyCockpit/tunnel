@@ -27,7 +27,7 @@
 //! are dropped by this guard. Clients insisting on these are unsupported;
 //! clients must use the legacy mechanism used by browsers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -89,6 +89,11 @@ const MAX_FRAME: usize = 4 + 65_535 + 3;
 const BIND_ATTEMPTS: usize = 32;
 /// Relay-to-relay packets queued for one relay before dropping.
 const HUB_QUEUE: usize = 256;
+/// How long a relay-to-relay packet may wait for the receiving relay to send
+/// first (see `hub_pending`). Bounded so a peer that never sends back cannot
+/// hold packets indefinitely; on expiry the packet is delivered and the turn
+/// server drops it if it still has no permission, as before.
+const HUB_PERM_HOLD: Duration = Duration::from_millis(500);
 
 /// A packet from another relay on this server, with its relay address.
 type HubPacket = (Vec<u8>, SocketAddr);
@@ -1017,6 +1022,9 @@ impl RelayAddressGenerator for RelayGen {
             sock,
             port,
             inbox: tokio::sync::Mutex::new(rx),
+            hub_pending: Mutex::new(VecDeque::new()),
+            hub_gate: Mutex::new(HashSet::new()),
+            hub_gate_notify: Notify::new(),
             shared: s.clone(),
             bucket: Mutex::new(Bucket::new()),
             released: AtomicBool::new(false),
@@ -1062,6 +1070,20 @@ struct RelayConn {
     port: u16,
     /// Packets from other relays on this server.
     inbox: tokio::sync::Mutex<mpsc::Receiver<HubPacket>>,
+    /// Hub packets received before this relay has sent to the sender's IP.
+    /// A TURN client sends its first packet (SendIndication) before the
+    /// receiving allocation has installed a permission or channel bind for
+    /// the shared relay IP, and the turn server drops packets arriving in
+    /// that window. Holding them here until this relay sends (which happens
+    /// only after its own permission was installed) or `HUB_PERM_HOLD`
+    /// elapses preserves the first packet instead of losing it. turn
+    /// 0.17.5 sends first packets from a spawned task, which widened that
+    /// window from a scheduling race to the usual case.
+    hub_pending: Mutex<VecDeque<(HubPacket, Instant)>>,
+    /// Own-relay IPs this relay has sent to; hub packets from these IPs are
+    /// releasable from `hub_pending`.
+    hub_gate: Mutex<HashSet<IpAddr>>,
+    hub_gate_notify: Notify,
     shared: Arc<Shared>,
     bucket: Mutex<Bucket>,
     released: AtomicBool,
@@ -1133,7 +1155,35 @@ impl Conn for RelayConn {
 
     async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
         let mut inbox = self.inbox.lock().await;
+        let mut inbox_closed = false;
         loop {
+            // Enable the gate notification before checking the gate, so an
+            // activation racing this loop cannot be missed.
+            let gate_changed = self.hub_gate_notify.notified();
+            tokio::pin!(gate_changed);
+            let _ = gate_changed.as_mut().enable();
+            let releasable = {
+                let pending = self.hub_pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.front().is_some_and(|((_, src), at)| {
+                    inbox_closed
+                        || at.elapsed() >= HUB_PERM_HOLD
+                        || self.hub_gate.lock().unwrap_or_else(|e| e.into_inner()).contains(&src.ip())
+                })
+            };
+            if releasable {
+                let ((data, src), _) = self.hub_pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap();
+                if self.allow(data.len()) {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    return Ok((n, src));
+                }
+                continue;
+            }
+            if inbox_closed && self.hub_pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                return Err(webrtc_util::Error::Other("relay closed".into()));
+            }
+            let deadline =
+                self.hub_pending.lock().unwrap_or_else(|e| e.into_inner()).front().map(|(_, at)| *at + HUB_PERM_HOLD);
             tokio::select! {
                 r = self.sock.recv_from(buf) => {
                     let (n, src) = r?;
@@ -1144,14 +1194,28 @@ impl Conn for RelayConn {
                     return Ok((n, src));
                 }
                 m = inbox.recv() => {
-                    let Some((data, src)) = m else { return Err(webrtc_util::Error::Other("relay closed".into())) };
-                    if !self.allow(data.len()) {
-                        continue;
+                    let Some((data, src)) = m else { inbox_closed = true; continue };
+                    let gate_open = self.hub_gate.lock().unwrap_or_else(|e| e.into_inner()).contains(&src.ip());
+                    if gate_open {
+                        if !self.allow(data.len()) {
+                            continue;
+                        }
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        return Ok((n, src));
                     }
-                    let n = data.len().min(buf.len());
-                    buf[..n].copy_from_slice(&data[..n]);
-                    return Ok((n, src));
+                    let mut pending = self.hub_pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.len() < HUB_QUEUE {
+                        pending.push_back(((data, src), Instant::now()));
+                    }
                 }
+                _ = &mut gate_changed => {}
+                _ = async move {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
             }
         }
     }
@@ -1167,6 +1231,13 @@ impl Conn for RelayConn {
             return Ok(buf.len());
         }
         if self.is_own_relay(target) {
+            // This relay's allocation has a permission for the target IP by
+            // now, so hub packets from that IP can be released (see
+            // `hub_pending`). Activate even if the target relay is gone.
+            let activated = self.hub_gate.lock().unwrap_or_else(|e| e.into_inner()).insert(target.ip());
+            if activated {
+                self.hub_gate_notify.notify_waiters();
+            }
             let inbox = self.shared.hub.lock().unwrap_or_else(|e| e.into_inner()).get(&target.port()).cloned();
             if let Some(inbox) = inbox {
                 let _ = inbox.try_send((buf.to_vec(), SocketAddr::from((self.shared.public_ip, self.port))));
